@@ -281,6 +281,15 @@ class EplbConfig:
     num_redundant_experts: int = 0
     eplb_policy_type: int = 2
     eplb_heat_collection_stage: str = "all"
+    # LPLB：batch 级动态负载均衡（路由级分流，与放置级 EPLB 正交）。
+    # 要求存在冗余放置（dynamic_eplb 或 expert_map_path 其一）。
+    enable_lplb: bool = False
+    lplb_min_tokens: int = 2048  # 门控级 4：batch token 数低于阈值回退静态绑定
+    lplb_dikin_iters: int = 5  # LP 求解 Dikin 迭代数
+    lplb_debug: bool = False  # 逐次调用日志（含 NPU 同步点，仅功能/耗时验证期使用）
+    lplb_use_npu_solve: bool = False  # LP 求解走 lplb_npu 内核（逻辑置换适配器）；扩展缺失/层不可映射自动回退 torch
+    lplb_use_npu_count_map: bool = False  # count/map 也走内核（虚拟部署视图）；依赖 lplb_use_npu_solve，视图缺失自动回退 torch
+    lplb_placement_repair: bool = False  # 再平衡输出修复到内核可映射拓扑（§P4 放置侧方案）；仅 dynamic_eplb 下生效
     # Model Runner V2 only. Restricts which batch phase contributes to the
     # upstream EPLB expert-load window; any prefill request marks the batch
     # as prefill.
@@ -309,6 +318,13 @@ class EplbConfig:
                 raise ValueError(f"{key} must greater than 0; got {value} instead")
         if self.eplb_policy_type not in [0, 1, 2, 3]:
             raise ValueError("eplb_policy_type must in [0, 1, 2, 3]")
+        if self.enable_lplb:
+            if not (self.dynamic_eplb or self.expert_map_path):
+                raise ValueError("enable_lplb requires redundant placement: set dynamic_eplb or expert_map_path")
+            if self.lplb_min_tokens < 0 or not isinstance(self.lplb_min_tokens, int):
+                raise ValueError(f"lplb_min_tokens must be a non-negative integer; got {self.lplb_min_tokens}")
+            if self.lplb_dikin_iters < 1 or not isinstance(self.lplb_dikin_iters, int):
+                raise ValueError(f"lplb_dikin_iters must be a positive integer; got {self.lplb_dikin_iters}")
         if self.dynamic_eplb:
             assert (
                 os.getenv("DYNAMIC_EPLB", "false").lower() in ("true", "1")

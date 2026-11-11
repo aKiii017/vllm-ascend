@@ -100,13 +100,18 @@ class VllmEplbAdaptor:
     _registered_moe_layers: list["torch.nn.Module"] = []
 
     @staticmethod
-    def register_layer(layer: "torch.nn.Module") -> None:
+    def register_layer(layer: "torch.nn.Module") -> int:
         """Register a MoE layer for EPLB. Called during layer initialization.
 
         Only real layers call this; PPMissingLayer won't, so the registry
         naturally contains only layers on this PP rank.
+
+        Returns the layer's EPLB index (registration order), which identifies
+        the layer throughout the update chain (log2phy_map_per_layer、
+        LPLB 边缘表均以此索引）。
         """
         VllmEplbAdaptor._registered_moe_layers.append(layer)
+        return len(VllmEplbAdaptor._registered_moe_layers) - 1
 
     def __init__(self, model, **args):
         super().__init__(**args)
@@ -141,6 +146,24 @@ class VllmEplbAdaptor:
         self.log2phy_map_per_layer = dict()
         for local_idx, layer in enumerate(self.moe_layers):
             self.log2phy_map_per_layer[local_idx] = layer.get_log2phy_map()
+
+        # LPLB：放置级 EPLB 之上的路由级动态分流（batch 级，不改权重）
+        self.lplb_planner = None
+        eplb_config = get_ascend_config().eplb_config
+        if eplb_config.enable_lplb:
+            from vllm_ascend.eplb.lplb import init_lplb_planner
+
+            self.lplb_planner = init_lplb_planner(eplb_config, self.moe_layers)
+            logger.info("[lplb] LPLB planner enabled for %s layers", self.num_moe_layers)
+
+    def update_lplb_tables(self, layer_id: int, global_expert_map: torch.Tensor) -> None:
+        """放置更新时同步重建 LPLB 边缘表（与 log2phy 同一事件、同一时机）。
+
+        须在 do_update_log2phy_map 之后调用，以取到更新后的 log2phy。
+        """
+        if self.lplb_planner is not None:
+            layer = self.moe_layers[layer_id]
+            self.lplb_planner.update_layer_tables(layer_id, global_expert_map, layer.get_log2phy_map())
 
     def init_buffer_tensor(self, num_buffer_tensor):
         buffer_tensor_shapes: dict[Any, list[torch.Size]] = dict()

@@ -103,28 +103,30 @@ class EplbUpdator:
     def wakeup_eplb_worker(self):
         self.eplb_process.planner_q.put(1)
 
+    def _start_weight_update(self, update_info):
+        (expert_send_info, expert_recv_info, updated_expert_map, log2phy_map, layer_id, global_expert_map) = update_info
+        log2phy_map_this_rank = torch.from_numpy(numpy.array(log2phy_map))
+        self.eplb_loader.set_log2phy_map(log2phy_map_this_rank)
+        updated_expert_map_this_rank = torch.from_numpy(numpy.array(updated_expert_map))
+        self.eplb_loader.set_lplb_global_map(torch.from_numpy(numpy.array(global_expert_map)))
+        self.eplb_loader.generate_expert_d2d_transfer_task(
+            expert_send_info,
+            expert_recv_info,
+            updated_expert_map_this_rank,
+            layer_id,
+        )
+
+        # set asynchronous stream for d2d expert weight update
+        self.reqs = []
+        self.eplb_loader.asyn_expert_weight_transfer(self.reqs)
+
     def forward_before(self):
         # Batch after eplb process being triggered, get update info provided by eplb process
         if self.get_update_info_flag():
             self.update_info_all = self.eplb_process.block_update_q.get()
         if self.update_expert_weight_flag():
             with record_function_or_nullcontext("EPLB generate p2p task"):
-                (expert_send_info, expert_recv_info, updated_expert_map, log2phy_map, layer_id) = (
-                    self.update_info_all.pop(0)
-                )
-                log2phy_map_this_rank = torch.from_numpy(numpy.array(log2phy_map))
-                self.eplb_loader.set_log2phy_map(log2phy_map_this_rank)
-                updated_expert_map_this_rank = torch.from_numpy(numpy.array(updated_expert_map))
-                self.eplb_loader.generate_expert_d2d_transfer_task(
-                    expert_send_info,
-                    expert_recv_info,
-                    updated_expert_map_this_rank,
-                    layer_id,
-                )
-
-                # set asynchronous stream for d2d expert weight update
-                self.reqs = []
-                self.eplb_loader.asyn_expert_weight_transfer(self.reqs)
+                self._start_weight_update(self.update_info_all.pop(0))
 
     def forward_end(self, eplb_heat_collection_status: bool = True):
         if self.wakeup_eplb_worker_flag():
@@ -154,10 +156,25 @@ class EplbUpdator:
 
         return moe_load
 
+    def _apply_initial_placement_repair(self):
+        self.eplb_process.request_initial_repair()
+        update_info_all = self.eplb_process.block_update_q.get()
+        for update_info in update_info_all:
+            self._start_weight_update(update_info)
+            self.eplb_loader.update_expert_map_and_weight(self.reqs)
+
     def warm_up_eplb(self):
         logger.info("[eplb/updator] Starting EPLB warm-up, rank=%s, world_size=%s", self.rank_id, self.world_size)
         self.shared_dict["expert_maps"] = self.adaptor.get_global_expert_map()
         self.compute_and_set_moe_load()
+        if (
+            self.eplb_config.enable_lplb
+            and self.eplb_config.lplb_placement_repair
+            and self.expert_map_record_path is None
+        ):
+            logger.info("[eplb/updator] Starting initial LPLB placement repair")
+            self._apply_initial_placement_repair()
+            logger.info("[eplb/updator] Initial LPLB placement repair completed")
 
         src_tensor = torch.empty((1,), device=self.device)
 

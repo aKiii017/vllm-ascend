@@ -1,0 +1,673 @@
+#
+# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# This file is a part of the vllm-ascend project.
+#
+"""LPLB 高频路径：count → solve → map（P2 torch 原型）。
+
+设计依据：LPLB-P1-design.md §4。三步全部用 torch 现成算子在 device 上完成，
+不引入自定义算子；整条路径（含 avail 判定）无 host 同步——所有分支通过
+torch.where 在 device 上选择，avail 失败计数存 device 张量，读取时才同步。
+语义即对拍 golden reference（§4.6）：
+
+- solve：全局单 LP（不按组拆），Dikin 仿射缩放迭代 ×lplb_dikin_iters，
+  可用性判定失败时全部边兜底 0.5 对半分
+- map：全局线性同余 key (i*499+41) & 0x7FFFFFFF 段内排序 + 精确整数分流
+  round(ratio_e × n_e)；key 值两两不同（499 与 2^31 互质），
+  排序结果与实现无关，AllGather 模式下各 rank 逐位一致
+- 打散不用原 kernel 的 % N_e 形式，天然规避 gcd(499, N_e)≠1 的非置换缺陷
+"""
+
+import os
+import threading
+import time
+
+import torch
+import torch.distributed as dist
+from vllm.logger import logger
+
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.eplb.lplb.npu_solve import (
+    NpuMapView,
+    NpuSolveView,
+    build_map_view,
+    build_npu_view,
+    kernel_available,
+)
+from vllm_ascend.eplb.lplb.tables import FALLBACK_RATIO, LayerTables, build_layer_tables
+
+# Dikin 迭代常数（§4.2，更新形式与 minilp.cu 对齐：d = x∘g 乘性更新）
+_STEP_FACTOR = 0.999  # 步长系数：α = 0.999 / d_max
+_AVAIL_D_MAX = 0.1  # 收敛判定：d_max 阈值（有符号 max，与 kernel 一致）
+_AVAIL_BIG_M = 1e-4  # 可行性判定：人工变量 x_M 上界
+_AVAIL_RESIDUAL = 0.05  # 可行性判定：|Ax-b|_max 阈值
+# map 打散常数（§4.3，对齐原 kernel 的线性同余形式）
+_SCATTER_MUL = 499
+_SCATTER_ADD = 41
+_KEY_MASK = 0x7FFFFFFF
+_GROUP_SIZE_MAP = 8  # map 内核实例化 G=8（lplb_launch.h LPLB_GROUP_SIZE）
+
+# 运行状态汇总日志的节流间隔（秒）。非 debug 模式下这是门控拒绝/求解失败
+# 等状态的唯一可见出口（§5-6 监控）
+_STAT_LOG_INTERVAL_S = 60.0
+
+
+class LplbPlanner:
+    """LPLB 状态持有与高频分流。由 eplb_adaptor 持有，经模块级单例访问。"""
+
+    def __init__(self, eplb_config) -> None:
+        self.min_tokens: int = eplb_config.lplb_min_tokens
+        self.dikin_iters: int = eplb_config.lplb_dikin_iters
+        self.tables: dict[int, LayerTables] = {}
+        self.device: torch.device | None = None
+        # 监控指标（§5-6）：device 张量计数器，读取时才同步
+        self.avail_fail_count: torch.Tensor | None = None  # int64 标量
+        self.solve_count: torch.Tensor | None = None  # int64 标量
+        # debug：逐次调用耗时/正确性日志（含 NPU 同步点，仅验证期使用）
+        self.debug: bool = bool(getattr(eplb_config, "lplb_debug", False))
+        self._time_sum = {"count": 0.0, "solve": 0.0, "map": 0.0, "total": 0.0}
+        self._time_n = 0
+        self.gate_reject: dict[str, int] = {}  # 门控拒绝原因 → 次数
+        # 运行期门控文件（验证专用，免重启 A/B）：LPLB_ASCEND_GATE_FILE=<path> 后，
+        # 文件内容为 "0" 时全层回退 log2phy；1s 缓存，缺文件/读失败视为开（生产默认不设）
+        self.gate_file: str = os.environ.get("LPLB_ASCEND_GATE_FILE", "")
+        self._gate_cache: tuple[float, bool] = (0.0, True)
+        self._last_stat_log = 0.0  # 上次汇总日志的 monotonic 时刻
+        # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
+        self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
+        self.npu_views: dict[int, "NpuSolveView"] = {}
+        self._wk_buffer: torch.Tensor | None = None  # [256] int32，solve 输入复用缓冲
+        self._npu_avail: torch.Tensor | None = None  # int32 标量，内核原地累计可用组数
+        self._npu_solve_calls = 0  # host 侧调用计数（配合 _npu_avail 求失败率）
+        self._last_debug: dict = {}  # 逐次调试信息（torch 路径在 _solve 写，内核路径在 _solve_npu 写）
+        if self.use_npu_solve and not kernel_available():
+            logger.warning("[lplb] lplb_use_npu_solve=true 但 lplb_npu 扩展不可用，回退 torch solve")
+            self.use_npu_solve = False
+        # count/map 内核档（§P4）：虚拟部署视图（NpuMapView），依赖 solve 视图的
+        # 定向+染色簿记；solve 视图不存在时自动整层回退 torch count/map
+        self.use_npu_count_map: bool = bool(
+            getattr(eplb_config, "lplb_use_npu_count_map", False)
+        ) and self.use_npu_solve
+        if getattr(eplb_config, "lplb_use_npu_count_map", False) and not self.use_npu_solve:
+            logger.warning(
+                "[lplb] lplb_use_npu_count_map 依赖 lplb_use_npu_solve，已禁用 count/map 内核档"
+            )
+        self.npu_map_views: dict[int, "NpuMapView"] = {}
+        self._n_sms: int = 24  # count/map 内核段切分（A3 单 die 24 AI core）
+        # 周期汇总日志改由后台线程触发（2026-11-10 trace 归因：原来挂在
+        # lplb_redirect 高频路径上，压测首请求时刻 8 个 worker 的节流同时到期，
+        # .item() 同步 + 日志写在 profiler with_stack 下每 rank 停 ~1.6s，
+        # 再被热度 allGather 放大成全员集合等待）。后台线程独立睡眠/触发，
+        # forward 关键路径不再承担任何 stats 开销。
+        self._stats_thread = threading.Thread(
+            target=self._stats_logger_loop, name="lplb-stats-logger", daemon=True
+        )
+        self._stats_thread.start()
+
+    @property
+    def out_of_scope_experts(self) -> int:
+        return sum(t.n_out_of_scope for t in self.tables.values())
+
+    def maybe_log_stats(self) -> None:
+        """周期性汇总运行状态（节流 _STAT_LOG_INTERVAL_S）。
+
+        仅保留给低频外部调用；高频路径（lplb_redirect）不调用——周期触发
+        在后台线程 _stats_logger_loop 中，避免 .item() 同步与日志写落在
+        forward 关键路径上（2026-11-10 trace 归因：单点可停 ~1.6s/rank）。
+        """
+        now = time.monotonic()
+        if now - self._last_stat_log < _STAT_LOG_INTERVAL_S:
+            return
+        self._last_stat_log = now
+        self._log_stats_once()
+
+    def _stats_logger_loop(self) -> None:
+        """后台慢循环：1s 刷门控文件缓存 + 到点写汇总日志。
+
+        门控文件的磁盘读全部收在本线程（每秒一次）——2026-11-10 trace 归因：
+        门控文件在 NFS 上时，高负载下单次 open 可阻塞秒级，绝不允许落在
+        forward 高频路径上。stats 的设备同步/日志写同理只阻塞本线程；
+        门控关闭时跳过设备读数（无 LPLB 活动，计数器无意义）。
+        """
+        next_stat = time.monotonic() + _STAT_LOG_INTERVAL_S
+        while True:
+            time.sleep(1.0)
+            try:
+                self._poll_gate_file()
+                now = time.monotonic()
+                if now < next_stat:
+                    continue
+                next_stat = now + _STAT_LOG_INTERVAL_S
+                self._last_stat_log = now
+                if not self._gate_open():
+                    continue
+                self._log_stats_once()
+            except Exception:
+                # stats/门控轮询是观测旁路，任何异常都不能影响服务
+                logger.warning("[lplb] stats logger iteration failed", exc_info=True)
+
+    def _poll_gate_file(self) -> None:
+        """读门控文件并刷新内存缓存（仅后台线程调用）。"""
+        if not self.gate_file:
+            return
+        try:
+            with open(self.gate_file) as f:
+                state = f.read().strip() != "0"
+        except Exception:
+            state = True  # 缺文件/读失败视为开（与初始化默认一致）
+        self._gate_cache = (time.monotonic(), state)
+
+    def _log_stats_once(self) -> None:
+        """读计数器并写一行汇总日志。覆盖：门控拒绝原因分布（LPLB 为何不触发）、
+        求解次数、avail 失败率、出域专家总数。device 计数器仅此处 .item() 同步。"""
+        if self.solve_count is None:
+            return
+        solve = int(self.solve_count.item())
+        avail_fail = int(self.avail_fail_count.item())
+        kernel_info = ""
+        if self._npu_avail is not None:
+            kernel_fail = self._npu_solve_calls - int(self._npu_avail.item())
+            kernel_info = (
+                f" kernel_solve={self._npu_solve_calls} kernel_avail_fail={kernel_fail}"
+            )
+        logger.info(
+            "[lplb] stats: solve=%d avail_fail=%d(%.3f%%) out_of_scope=%d gate_reject=%s%s",
+            solve,
+            avail_fail,
+            avail_fail / solve * 100 if solve else 0.0,
+            self.out_of_scope_experts,
+            self.gate_reject,
+            kernel_info,
+        )
+
+    def metrics(self) -> dict[str, float]:
+        """读取监控指标（含 host 同步，仅供打点/日志低频调用）。"""
+        n = max(self._time_n, 1)
+        return {
+            "solve_count": int(self.solve_count.item()) if self.solve_count is not None else 0,
+            "avail_fail_count": int(self.avail_fail_count.item()) if self.avail_fail_count is not None else 0,
+            "out_of_scope_experts": self.out_of_scope_experts,
+            "gate_reject": dict(self.gate_reject),
+            "avg_count_ms": self._time_sum["count"] / n,
+            "avg_solve_ms": self._time_sum["solve"] / n,
+            "avg_map_ms": self._time_sum["map"] / n,
+            "avg_total_ms": self._time_sum["total"] / n,
+            "timed_calls": self._time_n,
+        }
+
+    # ---------------- 低频：表构建 ----------------
+
+    def build_all_layers(self, moe_layers: list) -> None:
+        """init 时从各层初始放置表构建全部边缘表并下发 device。"""
+        first = moe_layers[0]
+        self.device = first.log2phy.device
+        self.solve_count = torch.zeros((), dtype=torch.int64, device=self.device)
+        self.avail_fail_count = torch.zeros((), dtype=torch.int64, device=self.device)
+        if self.use_npu_solve:
+            self._wk_buffer = torch.zeros(256, dtype=torch.int32, device=self.device)
+            self._npu_avail = torch.zeros(1, dtype=torch.int32, device=self.device)
+        n_inactive = 0
+        for layer_id, layer in enumerate(moe_layers):
+            global_map = getattr(layer, "global_expert_map", None)
+            if global_map is None:
+                logger.warning("[lplb] layer %s has no global_expert_map, LPLB inactive", layer_id)
+                n_inactive += 1
+                continue
+            self.update_layer_tables(layer_id, global_map, layer.get_log2phy_map())
+        logger.info(
+            "[lplb] planner built: %s active / %s total layers, out_of_scope_experts=%s",
+            len(self.tables) - n_inactive,
+            len(moe_layers),
+            self.out_of_scope_experts,
+        )
+
+    def update_layer_tables(
+        self,
+        layer_id: int,
+        global_expert_map: torch.Tensor,
+        log2phy: torch.Tensor | None = None,
+    ) -> None:
+        """放置刷新时重建单层边缘表（host 侧构建后下发，分钟级事件）。
+
+        log2phy 缺省时从层模块取当前值（与下发链路同源，保证一致）。
+        """
+        tables = build_layer_tables(global_expert_map, log2phy)
+        if tables.n_edges == 0:
+            # 无入域边：该层退化为纯静态绑定
+            self.tables.pop(layer_id, None)
+            self.npu_views.pop(layer_id, None)
+            self.npu_map_views.pop(layer_id, None)
+            logger.info(
+                "[lplb] layer=%s tables rebuilt: edges=0 out_of_scope=%d → 退化为静态绑定",
+                layer_id, tables.n_out_of_scope,
+            )
+            return
+        view = build_npu_view(tables) if self.use_npu_solve else None
+        map_view = (
+            build_map_view(tables, view)
+            if (self.use_npu_count_map and view is not None)
+            else None
+        )
+        if self.device is not None:
+            tables = tables.to_device(self.device)
+            if view is not None:
+                view = view.to_device(self.device)
+            if map_view is not None:
+                map_view = map_view.to_device(self.device)
+        self.tables[layer_id] = tables
+        if view is not None:
+            self.npu_views[layer_id] = view
+        else:
+            self.npu_views.pop(layer_id, None)
+        if map_view is not None:
+            self.npu_map_views[layer_id] = map_view
+        else:
+            self.npu_map_views.pop(layer_id, None)
+        logger.info(
+            "[lplb] layer=%s tables rebuilt: edges=%d out_of_scope=%d npu_solve=%s npu_map=%s",
+            layer_id, tables.n_edges, tables.n_out_of_scope,
+            "on" if view is not None else "off",
+            "on" if map_view is not None else "off",
+        )
+
+    def _gate_open(self) -> bool:
+        """运行期门控：只读内存缓存，返回后台线程最近一次刷新的结果。
+
+        forward 高频路径绝不做文件 IO（2026-11-10 trace 归因：NFS 上门控
+        文件读取在高负载时可阻塞秒级，曾落在 moe_forward 关键路径上）。
+        缓存由 _stats_logger_loop 每秒刷新，翻转延迟 ≤~1s（与原语义一致）。
+        """
+        if not self.gate_file:
+            return True
+        return self._gate_cache[1]
+
+    # ---------------- 高频：redirect ----------------
+
+    def redirect(
+        self,
+        layer_id: int,
+        topk_ids: torch.Tensor,
+        need_all_reduce: bool,
+        ep_group,
+    ) -> torch.Tensor | None:
+        """count → solve → map，返回物理 id；不可用时返回 None（回退 log2phy）。
+
+        输入为逻辑 id [T, K]（router 直出，无 padding、无共享专家）。
+        """
+        tables = self.tables.get(layer_id)
+        if tables is None:
+            return None
+        flat = topk_ids.reshape(-1).to(torch.int64)
+        if flat.numel() == 0:
+            return None
+
+        # ① count（§4.1）：本路径 topk_ids 无 -1 padding，直接直方图。
+        # MC2/AlltoAll 下 LP 需全局负载（all_reduce），map 用本地计数（与原版语义一致）；
+        # AllGather 下本地直方图即全局直方图，零通信。
+        # count/map 内核档（§P4）：count_idx 直方图 + map_idx 分流（虚拟部署视图），
+        # all_reduce 仍外置 HCCL；视图缺失/内核异常时整层回退 torch count/map。
+        t0 = self._tick()
+        view = self.npu_views.get(layer_id)
+        map_view = self.npu_map_views.get(layer_id) if self.use_npu_count_map else None
+        fake_flat: torch.Tensor | None = None
+        matrix: torch.Tensor | None = None
+        if map_view is not None:
+            try:
+                fake_flat = map_view.log2fake[flat]
+                total_256, matrix = torch.ops.lplb_npu.count_idx(
+                    fake_flat, self._n_sms, 256
+                )
+                # 内核计数在假逻辑空间；翻译回真实逻辑空间（gather 即反置换）
+                hist = total_256[map_view.log2fake].to(torch.int32)
+            except Exception:
+                self.gate_reject["npu_count_error"] = self.gate_reject.get("npu_count_error", 0) + 1
+                map_view, fake_flat, matrix = None, None, None
+        if map_view is None:
+            hist = torch.bincount(flat, minlength=tables.n_logical).to(torch.int32)
+        w_hist = hist
+        if need_all_reduce:
+            w_hist = hist.clone()
+            # ep_group 是 vllm GroupCoordinator(Patch)，torch.distributed 只接受
+            # 底层已注册的 ProcessGroup（device_group，HCCL）
+            pg = getattr(ep_group, "device_group", ep_group)
+            dist.all_reduce(w_hist, group=pg)
+        t1 = self._tick()
+
+        # ② solve（§4.2）：LP 输出每条边流向原件的比例
+        # NPU 内核路径（视图可映射时）；契约拒绝等异常落 torch 兜底
+        if view is not None:
+            try:
+                ratio_edges = self._solve_npu(view, w_hist)
+            except Exception:
+                self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
+                ratio_edges = self._solve(tables, w_hist.float())
+        else:
+            ratio_edges = self._solve(tables, w_hist.float())
+        ratio = torch.zeros(tables.n_logical, dtype=torch.float32, device=flat.device)
+        ratio[tables.edge_expert] = ratio_edges
+        t2 = self._tick()
+
+        # ③ map（§4.3）：精确整数分流，确定性打散
+        # 内核档：o_weight 用视图空间比例（flip 前的内核直出语义）；
+        # 内核打散 (cnt*499+41)%total 在 499|n_e 时退化为 499 量子化（§2.5 原实现
+        # 缺陷，内核忠实继承），debug 自检容差随之放宽
+        if map_view is not None:
+            try:
+                o_weight = torch.full(
+                    (1, _GROUP_SIZE_MAP, 2), FALLBACK_RATIO,
+                    dtype=torch.float32, device=flat.device,
+                ).view(-1)
+                view_ratio = torch.where(view.flip, 1.0 - ratio_edges, ratio_edges)
+                o_weight[map_view.ow_idx] = view_ratio
+                mapped_fake = torch.ops.lplb_npu.map_idx(
+                    fake_flat,
+                    o_weight.view(1, _GROUP_SIZE_MAP, 2),
+                    matrix,
+                    map_view.o2r,
+                    map_view.phy2log,
+                    self._n_sms,
+                    256,
+                )
+                out = map_view.out_translate[mapped_fake]
+            except Exception:
+                self.gate_reject["npu_map_error"] = self.gate_reject.get("npu_map_error", 0) + 1
+                out = self._map(tables, ratio, hist, flat)
+        else:
+            out = self._map(tables, ratio, hist, flat)
+        t3 = self._tick()
+
+        if self.debug:
+            self._log_call(layer_id, topk_ids, tables, ratio, hist, out, t0, t1, t2, t3)
+        return out.reshape(topk_ids.shape).to(topk_ids.dtype)
+
+    # ---------------- debug 计时与日志 ----------------
+
+    def _tick(self) -> float:
+        """debug 计时点。NPU 算子是异步的，取时前先同步；非 debug 模式零开销。"""
+        if not self.debug:
+            return 0.0
+        if self.device is not None and self.device.type != "cpu":
+            try:
+                torch.npu.synchronize()
+            except Exception:
+                pass
+        return time.perf_counter()
+
+    def _log_call(
+        self,
+        layer_id: int,
+        topk_ids: torch.Tensor,
+        t: LayerTables,
+        ratio: torch.Tensor,
+        hist: torch.Tensor,
+        out_flat: torch.Tensor,
+        t0: float,
+        t1: float,
+        t2: float,
+        t3: float,
+    ) -> None:
+        """逐次调用日志 + map 自检（逐边比对实际/期望原件分流数）。"""
+        # map 自检：对输出按物理 id 做直方图，逐边验证精确分流。
+        # 内核 map 档：打散式 (cnt*499+41)%n 在 499|n 时退化为 499 量子化
+        #（§2.5 原实现缺陷，内核忠实继承），自检容差放宽到 min(n,499)+1
+        kernel_map = layer_id in self.npu_map_views
+        phys_space = int(max(t.phy_orig.max(), t.phy_copy.max(), t.log2phy_static.max())) + 1
+        hist_out = torch.bincount(out_flat.to(torch.int64), minlength=phys_space)
+        expect_orig = torch.round(ratio[t.edge_expert] * hist[t.edge_expert].float()).to(torch.int64)
+        actual_orig = hist_out[t.phy_orig[t.edge_expert].to(torch.int64)]
+        if kernel_map:
+            tol = torch.clamp(hist[t.edge_expert].to(torch.int64), max=499) + 1
+            n_mismatch = int(((expect_orig - actual_orig).abs() > tol).sum())
+        else:
+            n_mismatch = int((expect_orig != actual_orig).sum())
+        in_scope_tok = int(hist[t.in_scope].sum())
+
+        d = self._last_debug
+        # 入域边的原件分流比例（avail=False 时全为 0.5 兜底值，所见即所得）
+        edge_ratio = ratio[t.edge_expert].tolist()
+        ratio_str = ",".join(f"{v:.2f}" for v in edge_ratio)
+        logger.info(
+            "[lplb] layer=%s T=%s K=%s | count %.3fms solve %.3fms map %.3fms total %.3fms | "
+            "avail=%s m=%.4f d_max=%.4f resid=%.4f x_M=%.2e | edges=%s in_scope_tok=%s map_mismatch=%s "
+            "ratio=[%s]",
+            layer_id,
+            topk_ids.shape[0],
+            topk_ids.shape[1],
+            (t1 - t0) * 1e3,
+            (t2 - t1) * 1e3,
+            (t3 - t2) * 1e3,
+            (t3 - t0) * 1e3,
+            d.get("avail"),
+            d.get("m", float("nan")),
+            d.get("d_max", float("nan")),
+            d.get("residual", float("nan")),
+            d.get("x_M", float("nan")),
+            t.n_edges,
+            in_scope_tok,
+            n_mismatch,
+            ratio_str,
+        )
+        if n_mismatch > 0:
+            logger.warning("[lplb] layer=%s map 分流不精确：%s 条边实际与期望不符", layer_id, n_mismatch)
+        self._time_sum["count"] += (t1 - t0) * 1e3
+        self._time_sum["solve"] += (t2 - t1) * 1e3
+        self._time_sum["map"] += (t3 - t2) * 1e3
+        self._time_sum["total"] += (t3 - t0) * 1e3
+        self._time_n += 1
+
+    @staticmethod
+    def _build_lp(t: LayerTables, w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """A 两段式构建：clone 静态结构，scatter 填 w 系数，Big-M 列 = b - A·1。
+
+        独立成方法供对拍测试复用（§5-2：scipy 用同一 (A, b, c) 求解比对）。
+        """
+        nv = t.nv
+        a = t.a_static.clone()
+        w_e = w[t.edge_expert]
+        a[t.w_rows, t.w_cols] = w_e.repeat(2)
+        b = t.b_static.clone()
+        b[: t.ep_size] = -(t.f_mat @ w)
+        a[:, nv - 1] = b - a @ torch.ones(nv, dtype=torch.float32, device=a.device)
+        return a, b, t.c_vec
+
+    def _solve_npu(self, view: NpuSolveView, w_hist: torch.Tensor) -> torch.Tensor:
+        """NPU 内核 LP 求解（与 §4.2 同语义同常数）。返回 [E] 原件比例（float32）。
+
+        内核已对不可用 group 原地落 0.5 兜底（probs 即为最终比例），
+        可用组数原地累计进 self._npu_avail（stats 汇总时读取，高频路径零同步）。
+        """
+        self._npu_solve_calls += 1
+        avail_before = int(self._npu_avail.item()) if self.debug else 0
+        wk = self._wk_buffer
+        wk.zero_()
+        wk[view.wk_idx] = (w_hist[view.wk_src] * view.wk_scale).to(torch.int32)
+        probs, _ = torch.ops.lplb_npu.solve(
+            wk.view(1, view.r2o.shape[0], 256 // view.r2o.shape[0]),
+            view.r2o,
+            view.phy2log,
+            self._npu_avail,
+        )
+        if self.debug:
+            # 内核不暴露 m/d_max/resid/x_M；avail 读计数器增量（debug 才付同步代价）
+            self._last_debug = {
+                "avail": int(self._npu_avail.item()) > avail_before,
+                "m": float("nan"), "d_max": float("nan"),
+                "residual": float("nan"), "x_M": float("nan"),
+            }
+        # 内核比例是视图空间（视图原件方向）语义；flip 边翻回 tables 原件方向
+        p = probs.view(-1)[view.ratio_idx]
+        return torch.where(view.flip, 1.0 - p, p)
+
+    def _solve(self, t: LayerTables, w: torch.Tensor) -> torch.Tensor:
+        """全局单 LP，Dikin 仿射缩放迭代。返回 [E] 原件比例。
+
+        标准形：min cᵀx s.t. Ax=b, x≥0；x=[a(E), b(E), s(R), m, x_M]。
+        全程无 host 同步：Cholesky 失败经 info 进入 avail 判定、落 0.5 兜底
+        （§4.6，规避原实现 posv status 未读的缺陷）。
+        """
+        self.solve_count += 1
+        e, nv = t.n_edges, t.nv
+
+        # w 归一化到 max=1，零保护：全零负载跳过归一化（§4.6）
+        w = w / w.max().clamp(min=1.0)
+        a, b, c = self._build_lp(t, w)
+
+        x = torch.ones(nv, dtype=torch.float32, device=a.device)
+        info = torch.zeros((), dtype=torch.int32, device=a.device)
+        d = torch.zeros(nv, dtype=torch.float32, device=a.device)
+        for _ in range(self.dikin_iters):
+            d2 = x * x
+            ad2 = a * d2.unsqueeze(0)  # A·D²
+            gram = ad2 @ a.T  # [NC, NC] SPD
+            lower, info = torch.linalg.cholesky_ex(gram)
+            y = torch.cholesky_solve((ad2 @ c).unsqueeze(1), lower).squeeze(1)
+            g = c - a.T @ y
+            # 乘性更新（对齐 minilp.cu）：d = x∘g，x ← x∘(1 − 0.999·d/d_max)。
+            # 该形式每步都把阻塞分量推进 99.9%，冷启动下 5 次迭代即可收敛；
+            # 教科书 D² 形式 + 0.9 比率检验在本 LP 上 30 次迭代仍有数 % 差距。
+            d = x * g
+            d_max = d.max()
+            alpha = _STEP_FACTOR / d_max.clamp(min=1e-12)  # d_max=0 即收敛，步长无害化
+            x = x * (1.0 - alpha * d)
+
+        residual = (a @ x - b).abs().max()
+        avail = (
+            (info == 0)
+            & (d.max() < _AVAIL_D_MAX)
+            & (x[nv - 1] >= 0)
+            & (x[nv - 1] < _AVAIL_BIG_M)
+            & (residual < _AVAIL_RESIDUAL)
+        )
+        self.avail_fail_count += (~avail).to(torch.int64)
+        if self.debug:
+            # 以下 .item() 类读取引入 host 同步，仅验证期开启
+            self._last_debug = {
+                "avail": bool(avail),
+                "d_max": float(d.max()),
+                "residual": float(residual),
+                "x_M": float(x[nv - 1]),
+                "m": float(x[nv - 2]),
+            }
+            if not self._last_debug["avail"]:
+                logger.warning(
+                    "[lplb] LP avail 失败，本层全部边兜底 0.5：info=%s d_max=%.4f resid=%.4f x_M=%.2e",
+                    int(info),
+                    self._last_debug["d_max"],
+                    self._last_debug["residual"],
+                    self._last_debug["x_M"],
+                )
+        fallback = torch.full((e,), FALLBACK_RATIO, dtype=torch.float32, device=a.device)
+        return torch.where(avail, x[:e].clamp(0.0, 1.0), fallback)
+
+    def _map(
+        self,
+        t: LayerTables,
+        ratio: torch.Tensor,
+        counts_local: torch.Tensor,
+        flat: torch.Tensor,
+    ) -> torch.Tensor:
+        """比例 → 物理 id。key = (i*499+41) & 0x7FFFFFFF 两两不同，
+        按 (专家, key) 排序取段内位次，前 round(ratio_e × n_e) 个去原件。"""
+        device = flat.device
+        n = flat.numel()
+        key = (torch.arange(n, dtype=torch.int64, device=device) * _SCATTER_MUL + _SCATTER_ADD) & _KEY_MASK
+        sort_key = flat * (_KEY_MASK + 1) + key  # 字典序 (e, key)，值唯一 → 排序结果与实现无关
+        order = torch.argsort(sort_key)
+        e_sorted = flat[order]
+
+        counts = counts_local.to(torch.int64)
+        seg_start = counts.cumsum(0) - counts
+        seg_pos = torch.arange(n, dtype=torch.int64, device=device) - seg_start[e_sorted]
+        n_orig = torch.round(ratio * counts.to(torch.float32)).to(torch.int64)
+
+        in_scope_sorted = t.in_scope[e_sorted]
+        to_orig = in_scope_sorted & (seg_pos < n_orig[e_sorted])
+        routed_sorted = torch.where(
+            in_scope_sorted,
+            torch.where(to_orig, t.phy_orig[e_sorted], t.phy_copy[e_sorted]),
+            t.log2phy_static[e_sorted],
+        )
+        out = torch.empty_like(routed_sorted)
+        out[order] = routed_sorted
+        return out
+
+
+# ---------------- 模块级单例与门控入口 ----------------
+
+_PLANNER: LplbPlanner | None = None
+
+
+def get_lplb_planner() -> LplbPlanner | None:
+    return _PLANNER
+
+
+def init_lplb_planner(eplb_config, moe_layers: list) -> LplbPlanner:
+    """由 eplb_adaptor 在 init 时调用（§3.4 级 1 校验已在 config/adaptor 完成）。"""
+    global _PLANNER
+    planner = LplbPlanner(eplb_config)
+    planner.build_all_layers(moe_layers)
+    _PLANNER = planner
+    return planner
+
+
+def _is_graph_capturing() -> bool:
+    """ACL Graph 捕获检测（§3.4 级 3：P2 仅 eager 路径启用）。"""
+    try:
+        return bool(torch.npu.is_current_stream_capturing())
+    except Exception:
+        return False
+
+
+def lplb_redirect(layer, topk_ids: torch.Tensor, in_profile_run: bool) -> torch.Tensor | None:
+    """routed_experts._select_experts 的分叉入口。返回 None = 回退 log2phy 原路径。
+
+    门控（§3.4，级 1 已在 init 校验）：级 2 profile run / 级 3 图捕获 / 级 4 token 阈值。
+    拒绝原因计入 planner.gate_reject，debug 模式下逐次打 debug 日志。
+    """
+    planner = _PLANNER
+    if planner is None:
+        return None
+    # 周期 stats 汇总已由 planner 后台线程负责，高频路径零调用
+    reason = None
+    if in_profile_run:
+        reason = "profile_run"
+    elif not planner._gate_open():
+        reason = "gate_file"
+    elif topk_ids.shape[0] < planner.min_tokens:
+        reason = "min_tokens"
+    elif _is_graph_capturing():
+        reason = "graph_capture"
+    if reason is not None:
+        planner.gate_reject[reason] = planner.gate_reject.get(reason, 0) + 1
+        if planner.debug:
+            logger.debug(
+                "[lplb] gate reject layer=%s reason=%s T=%s",
+                getattr(layer, "eplb_layer_index", "?"),
+                reason,
+                topk_ids.shape[0],
+            )
+        return None
+    try:
+        comm_type = getattr(_EXTRA_CTX, "moe_comm_type", None)
+    except AssertionError:
+        # forward context 未建立（非前向路径调用），按零通信处理
+        comm_type = None
+    need_all_reduce = comm_type in (MoECommType.MC2, MoECommType.ALLTOALL, MoECommType.FUSED_MC2)
+    ep_group = None
+    if need_all_reduce:
+        ep_group = getattr(layer.moe_config, "ep_group", None)
+        if ep_group is None:
+            planner.gate_reject["no_ep_group"] = planner.gate_reject.get("no_ep_group", 0) + 1
+            return None
+    return planner.redirect(layer.eplb_layer_index, topk_ids, need_all_reduce, ep_group)

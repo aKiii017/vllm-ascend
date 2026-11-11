@@ -34,6 +34,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.eplb.adaptor.vllm_adaptor import VllmEplbAdaptor
 from vllm_ascend.eplb.core.eplb_utils import init_eplb_config
+from vllm_ascend.eplb.lplb import lplb_redirect
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -441,6 +442,9 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         self.ascend_expert_map: torch.Tensor | None = None
         self.log2phy: torch.Tensor | None = None
         self.global_redundant_expert_num: int = 0
+        # LPLB：batch 级动态分流开关与 EPLB 层索引（init_eplb 内赋值）
+        self._lplb_enabled = False
+        self.eplb_layer_index = -1
         self.ascend_pertoken_scale: torch.Tensor | None = None
         self.ascend_mc2_mask: torch.Tensor | None = None
         if not self._use_v2_model_runner:
@@ -544,6 +548,10 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         # which maps logical expert IDs to the local physical slots.
 
         self.dynamic_eplb = eplb_config.dynamic_eplb and (self.log2phy is not None)
+        self._lplb_enabled = bool(eplb_config.enable_lplb) and self.log2phy is not None
+        if self._lplb_enabled and get_ascend_config().enable_force_eplb:
+            logger.warning_once("enable_lplb conflicts with enable_force_eplb; LPLB disabled")
+            self._lplb_enabled = False
         self.multi_stage = False
         self.load_counter = None
         self.num_iter = None
@@ -575,7 +583,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         # Register this MoE layer with EPLB for PP compatibility.
         # PPMissingLayer (nn.Identity) never calls AscendFusedMoE.__init__,
         # so only real MoE layers on this rank are registered.
-        VllmEplbAdaptor.register_layer(self)
+        self.eplb_layer_index = VllmEplbAdaptor.register_layer(self)
 
     def _promote_attr_to_buffer(self, name: str) -> None:
         """Move an existing tensor attribute onto a Level-2 restorable named buffer."""
@@ -650,7 +658,13 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             input_ids=input_ids,
         )
         if self.log2phy is not None:
-            topk_ids = self.log2phy[topk_ids]
+            if self._lplb_enabled:
+                # LPLB：逻辑 id 经 LP 动态分流（count→solve→map）；
+                # 门控/求解失败时返回 None，回退静态查表
+                redirected = lplb_redirect(self, topk_ids, enable_force_load_balance)
+                topk_ids = redirected if redirected is not None else self.log2phy[topk_ids]
+            else:
+                topk_ids = self.log2phy[topk_ids]
 
         num_shared_experts = self.n_shared_experts
         if num_shared_experts is None:

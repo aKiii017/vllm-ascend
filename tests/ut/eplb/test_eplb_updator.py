@@ -81,6 +81,63 @@ class TestEplbUpdatorComputeAndSetMoeLoad(unittest.TestCase):
         self.assertEqual(moe_load.shape, (100, 58, self.world_size, 8))
         self.assertTrue("moe_load" in self.updator.shared_dict)
         self.assertEqual(moe_load.device.type, "cpu")
+    def test_initial_repair_applies_each_layer_synchronously(self):
+        update_infos = [
+            ([], [], [[0, 1]], [0, 1], layer_id, [[0, 1]])
+            for layer_id in range(2)
+        ]
+        self.eplb_process.block_update_q.get.return_value = update_infos
+        events = []
+        self.loader.generate_expert_d2d_transfer_task.side_effect = (
+            lambda *args: events.append(("prepare", args[3]))
+        )
+        self.loader.asyn_expert_weight_transfer.side_effect = (
+            lambda _: events.append(("transfer", len(events) // 3))
+        )
+        self.loader.update_expert_map_and_weight.side_effect = (
+            lambda _: events.append(("commit", (len(events) - 1) // 3))
+        )
+
+        self.updator._apply_initial_placement_repair()
+
+        self.eplb_process.request_initial_repair.assert_called_once_with()
+        self.assertEqual(
+            events,
+            [
+                ("prepare", 0),
+                ("transfer", 0),
+                ("commit", 0),
+                ("prepare", 1),
+                ("transfer", 1),
+                ("commit", 1),
+            ],
+        )
+
+    def test_warm_up_applies_initial_repair_before_profile_traffic(self):
+        self.eplb_config.enable_lplb = True
+        self.eplb_config.lplb_placement_repair = True
+        self.updator.expert_map_record_path = None
+        self.mock_comm_group.world_size = 1
+        self.mock_comm_group.rank_in_group = 0
+        self.adaptor.get_global_expert_map.return_value = torch.zeros(1, 1, 1)
+
+        with patch.object(self.updator, "_apply_initial_placement_repair") as repair:
+            self.updator.warm_up_eplb()
+
+        repair.assert_called_once_with()
+
+    def test_warm_up_preserves_recording_mode(self):
+        self.eplb_config.enable_lplb = True
+        self.eplb_config.lplb_placement_repair = True
+        self.updator.expert_map_record_path = "/tmp/expert_map.json"
+        self.mock_comm_group.world_size = 1
+        self.mock_comm_group.rank_in_group = 0
+        self.adaptor.get_global_expert_map.return_value = torch.zeros(1, 1, 1)
+
+        with patch.object(self.updator, "_apply_initial_placement_repair") as repair:
+            self.updator.warm_up_eplb()
+
+        repair.assert_not_called()
 
 
 if __name__ == "__main__":
