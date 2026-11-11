@@ -29,7 +29,7 @@ count/map 仍走已验证的 torch 路径（§4.1/§4.3），数值等价性不�
 - G=8 时 D ∈ {1,2}（模板实例化）；G × n_phy ≤ 512；每逻辑专家 ≤2 实例
 
 逐层可映射条件（不满足则返回 None，planner 回退 torch 求解）：
-1. ep_size == 8（当前部署；内核另有 (16,2)/(32,x) 实例化可扩展）
+1. ep_size ∈ {8, 16}（按 _KERNEL_GEOMETRY 选内核几何；EP16 需 (16,2)@512 构建）
 2. 边二分图（原件 rank × 副本 rank）**定向后**单侧最大度 ≤ 2 → 可 2-染色成全
    排列 r2o。朝向是自由变量（LP 对原件/副本对称）：tables.orient_edges
    穷举最优定向，判据等价于"每 rank 无向关联边数 ≤4"（§P4）
@@ -50,15 +50,16 @@ import torch
 from vllm_ascend.eplb.lplb.tables import orient_edges  # 自 placement_repair 迁入（repair 已抽离）
 from vllm_ascend.eplb.lplb.tables import LayerTables
 
-# 内核固定常量（solve_plugin.cpp / solve_launch.h）
-_N_LOGICAL = 256  # 虚拟逻辑专家总数（内核 smem 定死）
-_GROUP_SIZE = 8  # 当前部署 EP 组大小（内核实例化 G=8）
-_LOCAL_LOGICAL = _N_LOGICAL // _GROUP_SIZE  # 32，每 rank 虚拟逻辑槽数
-_NULL_EXPERT = _N_LOGICAL - 1  # 255：占位专家，workload 恒 0
-_MAX_DUP = 2  # G=8 实例化的最大 D
-# map 内核几何（lplb_launch.h：N_LOGICAL=256 / GROUP_SIZE=8 / DUP_PER_RANK=2）
+# 内核几何表：每种内核构建对应一组 (GROUP_SIZE, N_LOGICAL)；视图按
+# tables.ep_size 选择，内核侧 TORCH_CHECK 把关，不匹配该层回退 torch。
+#   EP8  : (8,2)@256 —— lplb-handover-20261104 lplb-port/npu 预编译包
+#   EP16 : (16,2)@512 —— lplb-work/npu-ep16 构建（count/map 需 GROUP_SIZE=16 重建）
+_KERNEL_GEOMETRY = {
+    8: dict(n_logical=256, dup=2),
+    16: dict(n_logical=512, dup=2),
+}
 _MAP_DUP = 2  # map 内核仅实例化 D=2（dup=1 的视图补恒等列凑齐）
-_MAP_N_LOCAL = _LOCAL_LOGICAL + _MAP_DUP  # 34 = 每 rank 虚拟物理槽数
+_MAX_DUP = 2  # 适配器支持的最大边度（内核 r2o 单侧度上限）
 
 
 @dataclass
@@ -143,13 +144,18 @@ def build_npu_view(tables: LayerTables) -> NpuSolveView | None:
     边朝向经 orient_edges 优化（§P4）：flip=1 的边以 tables 的副本方作视图原件，
     读比例时在 planner 侧翻回（ratio_real = flip ? 1-p : p）。
     """
-    if tables.ep_size != _GROUP_SIZE:
+    geom = _KERNEL_GEOMETRY.get(tables.ep_size)
+    if geom is None:
         return None
+    G = tables.ep_size
+    n_log = geom["n_logical"]
+    local = n_log // G
+    null_expert = n_log - 1
     n_edges = tables.n_edges
     origins = tables.w_rows[:n_edges].tolist()
     copies = tables.w_rows[n_edges:].tolist()
     pairs = list(zip(origins, copies))
-    flips = orient_edges(pairs, _GROUP_SIZE)
+    flips = orient_edges(pairs, G)
     if flips is None:
         return None
     # 定向：视图 (origin, copy) 按 flip 交换
@@ -161,22 +167,22 @@ def build_npu_view(tables: LayerTables) -> NpuSolveView | None:
     dup = max(colors) + 1 if colors else 1
 
     # r2o：真实边填入对应列，每列补全为全排列（补全对为 workload=0 的哑边）
-    r2o = torch.full((_GROUP_SIZE, dup), -1, dtype=torch.int32)
+    r2o = torch.full((G, dup), -1, dtype=torch.int32)
     for d in range(dup):
         used_c = {copies[k] for k in range(n_edges) if colors[k] == d}
         used_o = {origins[k] for k in range(n_edges) if colors[k] == d}
         for k in range(n_edges):
             if colors[k] == d:
                 r2o[copies[k], d] = origins[k]
-        free_c = [c for c in range(_GROUP_SIZE) if c not in used_c]
-        free_o = [o for o in range(_GROUP_SIZE) if o not in used_o]
+        free_c = [c for c in range(G) if c not in used_c]
+        free_o = [o for o in range(G) if o not in used_o]
         for c, o in zip(free_c, free_o):
             r2o[c, d] = o
     if int(r2o.min()) < 0:  # 度数检查保证不会触发，防御性断言
         return None
 
-    n_phy = _LOCAL_LOGICAL + dup
-    phy2log = torch.full((_GROUP_SIZE * n_phy,), _NULL_EXPERT, dtype=torch.int32)
+    n_phy = local + dup
+    phy2log = torch.full((G * n_phy,), null_expert, dtype=torch.int32)
     wk_idx: list[int] = []
     wk_src: list[int] = []
     wk_scale: list[float] = []
@@ -185,9 +191,9 @@ def build_npu_view(tables: LayerTables) -> NpuSolveView | None:
     # 入域边：原件占虚拟逻辑区第 d 槽（v = o*32+d），副本占副本区第 d 槽
     for k in range(n_edges):
         o, c, d = origins[k], copies[k], colors[k]
-        vid = o * _LOCAL_LOGICAL + d
+        vid = o * local + d
         phy2log[o * n_phy + d] = vid
-        phy2log[c * n_phy + _LOCAL_LOGICAL + d] = vid
+        phy2log[c * n_phy + local + d] = vid
         wk_idx.append(vid)
         wk_src.append(int(tables.edge_expert[k]))
         wk_scale.append(1.0)
@@ -195,14 +201,14 @@ def build_npu_view(tables: LayerTables) -> NpuSolveView | None:
 
     # 固定负载（f_mat 非零项）：单实例专家 share=1.0；出域专家按 1/ndup 分摊，
     # 每个承载 rank 占一个固定槽（v = r*32 + 槽号），与 torch LP 的 f_r 同语义
-    fixed_ptr = [dup] * _GROUP_SIZE
+    fixed_ptr = [dup] * G
     f_nonzero = (tables.f_mat != 0).nonzero()
     for r64, e64 in f_nonzero.tolist():
         slot = fixed_ptr[r64]
-        if slot >= _LOCAL_LOGICAL:
+        if slot >= local:
             return None  # 固定槽溢出（病态放置），回退 torch
         fixed_ptr[r64] += 1
-        vid = r64 * _LOCAL_LOGICAL + slot
+        vid = r64 * local + slot
         phy2log[r64 * n_phy + slot] = vid
         wk_idx.append(vid)
         wk_src.append(e64)
@@ -224,7 +230,7 @@ def build_npu_view(tables: LayerTables) -> NpuSolveView | None:
 
 
 def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None:
-    """由 solve 视图派生 map_idx 虚拟部署（几何：n_local=34，COMBINED=1）。
+    """由 solve 视图派生 map_idx 虚拟部署（几何随 tables.ep_size：EP8 n_local=34，EP16 n_local=18）。
 
     布局约定（与内核算术对齐）：
     - 入域边 k（定向后原件 rank o、副本 rank c、染色 d，取自 solve 视图簿记）：
@@ -234,6 +240,13 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
     - 未用槽位 phy2log 填 255（_NULL_EXPERT），对应零负载哑专家
     dup==1 的 solve 视图补第二列恒等置换凑齐 map 内核的 D=2 实例化。
     """
+    geom = _KERNEL_GEOMETRY.get(tables.ep_size)
+    if geom is None:
+        return None
+    G = tables.ep_size
+    n_log = geom["n_logical"]
+    local = n_log // G
+    null_expert = n_log - 1
     n_edges = tables.n_edges
     origins = view.edge_o.tolist()
     copies = view.edge_c.tolist()
@@ -243,7 +256,7 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
     dup = view.dup
 
     # 假逻辑 id 分配：入域边 ℓ=o*32+d（(o,d) 唯一性由染色保证）
-    edge_fake = [o * _LOCAL_LOGICAL + d for o, d in zip(origins, colors)]
+    edge_fake = [o * local + d for o, d in zip(origins, colors)]
     if len(set(edge_fake)) != n_edges:
         return None
     used = set(edge_fake)
@@ -252,8 +265,8 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
     # 自由池：ℓ%32 ≥ 2（避开各 rank 平衡区槽 0/1，防误分流）
     pool = [
         fake
-        for fake in range(_N_LOGICAL)
-        if fake % _LOCAL_LOGICAL >= _MAP_DUP and fake not in used
+        for fake in range(n_log)
+        if fake % local >= _MAP_DUP and fake not in used
     ]
     free_experts = [e for e in range(n_logical) if e not in edge_experts]
     if len(free_experts) > len(pool):
@@ -265,16 +278,16 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
         log2fake[e] = fake
 
     # 虚拟部署 phy2log：home 槽恒等（内核按 ℓ 算术定位原件槽），其余 255
-    n_local = _MAP_N_LOCAL
-    phy2log = torch.full((_GROUP_SIZE * n_local,), _NULL_EXPERT, dtype=torch.int32)
+    n_local = local + _MAP_DUP
+    phy2log = torch.full((G * n_local,), null_expert, dtype=torch.int32)
     for fake in edge_fake + pool[: len(free_experts)]:
-        phy2log[(fake // _LOCAL_LOGICAL) * n_local + fake % _LOCAL_LOGICAL] = fake
+        phy2log[(fake // local) * n_local + fake % local] = fake
 
     # o2r = r2o 每列的逆置换（dup==1 时先补第二列恒等置换——map 内核只有
     # D=2 实例化，该列全哑；补列后再求逆，保证每列都是真置换）
     if dup < _MAP_DUP:
         r2o_full = torch.cat(
-            [view.r2o, torch.arange(_GROUP_SIZE, dtype=torch.int32).unsqueeze(1)], dim=1
+            [view.r2o, torch.arange(G, dtype=torch.int32).unsqueeze(1)], dim=1
         )
     else:
         r2o_full = view.r2o
@@ -284,16 +297,16 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
     ow_idx = torch.tensor(
         [o * _MAP_DUP + d for o, d in zip(origins, colors)], dtype=torch.int64
     )
-    out_translate = torch.zeros(_GROUP_SIZE * n_local, dtype=torch.int64)
+    out_translate = torch.zeros(G * n_local, dtype=torch.int64)
     for k, e in enumerate(tables.edge_expert.tolist()):
         o, c, d, f = origins[k], copies[k], colors[k], flips[k]
         phy_view_orig = int(tables.phy_copy[e] if f else tables.phy_orig[e])
         phy_view_copy = int(tables.phy_orig[e] if f else tables.phy_copy[e])
         fake = edge_fake[k]
-        out_translate[(fake // _LOCAL_LOGICAL) * n_local + fake % _LOCAL_LOGICAL] = phy_view_orig
-        out_translate[c * n_local + _LOCAL_LOGICAL + d] = phy_view_copy
+        out_translate[(fake // local) * n_local + fake % local] = phy_view_orig
+        out_translate[c * n_local + local + d] = phy_view_copy
     for e, fake in zip(free_experts, pool):
-        out_translate[(fake // _LOCAL_LOGICAL) * n_local + fake % _LOCAL_LOGICAL] = int(
+        out_translate[(fake // local) * n_local + fake % local] = int(
             tables.log2phy_static[e]
         )
 

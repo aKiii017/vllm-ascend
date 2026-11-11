@@ -39,6 +39,7 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.eplb.lplb.npu_solve import (
+    _KERNEL_GEOMETRY,
     NpuMapView,
     NpuSolveView,
     build_map_view,
@@ -56,7 +57,6 @@ _AVAIL_RESIDUAL = 0.05  # 可行性判定：|Ax-b|_max 阈值
 _SCATTER_MUL = 499
 _SCATTER_ADD = 41
 _KEY_MASK = 0x7FFFFFFF
-_GROUP_SIZE_MAP = 8  # map 内核实例化 G=8（lplb_launch.h LPLB_GROUP_SIZE）
 
 # 运行状态汇总日志的节流间隔（秒）。非 debug 模式下这是门控拒绝/求解失败
 # 等状态的唯一可见出口（§5-6 监控）
@@ -87,7 +87,7 @@ class LplbPlanner:
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
         self.npu_views: dict[int, "NpuSolveView"] = {}
-        self._wk_buffer: torch.Tensor | None = None  # [256] int32，solve 输入复用缓冲
+        self._wk_buffer: torch.Tensor | None = None  # [max N_LOGICAL] int32，solve 输入复用缓冲（按内核几何取前缀）
         self._npu_avail: torch.Tensor | None = None  # int32 标量，内核原地累计可用组数
         self._npu_solve_calls = 0  # host 侧调用计数（配合 _npu_avail 求失败率）
         self._last_debug: dict = {}  # 逐次调试信息（torch 路径在 _solve 写，内核路径在 _solve_npu 写）
@@ -215,7 +215,10 @@ class LplbPlanner:
         self.solve_count = torch.zeros((), dtype=torch.int64, device=self.device)
         self.avail_fail_count = torch.zeros((), dtype=torch.int64, device=self.device)
         if self.use_npu_solve:
-            self._wk_buffer = torch.zeros(256, dtype=torch.int32, device=self.device)
+            self._wk_buffer = torch.zeros(
+                max(g["n_logical"] for g in _KERNEL_GEOMETRY.values()),
+                dtype=torch.int32, device=self.device,
+            )
             self._npu_avail = torch.zeros(1, dtype=torch.int32, device=self.device)
         n_inactive = 0
         for layer_id, layer in enumerate(moe_layers):
@@ -326,7 +329,7 @@ class LplbPlanner:
             try:
                 fake_flat = map_view.log2fake[flat]
                 total_256, matrix = torch.ops.lplb_npu.count_idx(
-                    fake_flat, self._n_sms, 256
+                    fake_flat, self._n_sms, 256  # block_dim：分段并行参数，非 N_LOGICAL
                 )
                 # 内核计数在假逻辑空间；翻译回真实逻辑空间（gather 即反置换）
                 hist = total_256[map_view.log2fake].to(torch.int32)
@@ -365,19 +368,19 @@ class LplbPlanner:
         if map_view is not None:
             try:
                 o_weight = torch.full(
-                    (1, _GROUP_SIZE_MAP, 2), FALLBACK_RATIO,
+                    (1, tables.ep_size, 2), FALLBACK_RATIO,
                     dtype=torch.float32, device=flat.device,
                 ).view(-1)
                 view_ratio = torch.where(view.flip, 1.0 - ratio_edges, ratio_edges)
                 o_weight[map_view.ow_idx] = view_ratio
                 mapped_fake = torch.ops.lplb_npu.map_idx(
                     fake_flat,
-                    o_weight.view(1, _GROUP_SIZE_MAP, 2),
+                    o_weight.view(1, tables.ep_size, 2),
                     matrix,
                     map_view.o2r,
                     map_view.phy2log,
                     self._n_sms,
-                    256,
+                    256,  # block_dim，同上
                 )
                 out = map_view.out_translate[mapped_fake]
             except Exception:
@@ -492,8 +495,9 @@ class LplbPlanner:
         wk = self._wk_buffer
         wk.zero_()
         wk[view.wk_idx] = (w_hist[view.wk_src] * view.wk_scale).to(torch.int32)
+        n_log = _KERNEL_GEOMETRY[view.r2o.shape[0]]["n_logical"]
         probs, _ = torch.ops.lplb_npu.solve(
-            wk.view(1, view.r2o.shape[0], 256 // view.r2o.shape[0]),
+            wk[:n_log].view(1, view.r2o.shape[0], n_log // view.r2o.shape[0]),
             view.r2o,
             view.phy2log,
             self._npu_avail,

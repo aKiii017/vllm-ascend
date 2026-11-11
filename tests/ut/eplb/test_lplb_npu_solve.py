@@ -29,7 +29,7 @@ import unittest
 import torch
 
 from vllm_ascend.eplb.lplb.npu_solve import (
-    _LOCAL_LOGICAL,
+    _KERNEL_GEOMETRY,
     build_npu_view,
     kernel_available,
 )
@@ -85,7 +85,9 @@ class TestBuildNpuView(unittest.TestCase):
         view = build_npu_view(tables)
         self.assertIsNotNone(view)
         self.assertEqual(view.dup, 1)
-        self.assertEqual(int(view.phy2log.numel()), EP * (_LOCAL_LOGICAL + 1))
+        _g = _KERNEL_GEOMETRY[EP]
+        _local = _g["n_logical"] // EP
+        self.assertEqual(int(view.phy2log.numel()), EP * (_local + 1))
         # r2o 单列必须是全排列
         self.assertEqual(sorted(view.r2o[:, 0].tolist()), list(range(EP)))
         # 值域契约
