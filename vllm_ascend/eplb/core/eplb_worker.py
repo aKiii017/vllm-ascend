@@ -34,7 +34,6 @@ class EplbWorker:
         policy_type,
         enable_d2d: bool = True,
         tp_size: int | None = None,
-        lplb_placement_repair: bool = False,
     ):
         self.policy_type = policy_type
         self.policy = PolicyFactory.generate_policy(policy_type)
@@ -44,15 +43,12 @@ class EplbWorker:
         self.tp_size = tp_size
         self.rank_id = get_ep_group().rank_in_group
         self.multi_stage = policy_type == 3
-        # LPLB 放置修复（§P4）：再平衡输出约束到内核可映射拓扑（度条件），
-        # 不可修复的层原样保留（下游 LPLB 适配器自动回退 torch solve）
-        self.lplb_placement_repair = lplb_placement_repair
         # 热度落盘探针（LPLB 分流分析用）：设 VLLM_ASCEND_LPLB_HEAT_DUMP=<dir> 后，
         # rank0 每个再平衡周期把 [L,G,S] 热度 + 新旧放置存成 npz
         self.heat_dump_dir = os.environ.get("VLLM_ASCEND_LPLB_HEAT_DUMP", "")
         self._heat_dump_cycle = 0
 
-    def do_update(self, initial_repair: bool = False):
+    def do_update(self):
         # put data in to queue
         # in process self.policy.generate_policy()
         # get epxert table && tensor
@@ -69,23 +65,17 @@ class EplbWorker:
             else:
                 raise ValueError("Failed to get expert_maps from shared_dict.")
 
-        if initial_repair:
-            load_info = None
-        else:
-            # Get MOE load information
-            load_info = self.fetch_and_sum_load_info()
-            if load_info is None:
-                logger.debug("[eplb/worker] No moe_load data available yet, skipping this cycle")
-                return
+        # Get MOE load information
+        load_info = self.fetch_and_sum_load_info()
+        if load_info is None:
+            logger.debug("[eplb/worker] No moe_load data available yet, skipping this cycle")
+            return
 
         old_placement = self.global2local(self.old_expert_maps, self.num_local_experts)
-        if initial_repair:
-            new_placement = old_placement.clone()
-        else:
-            # Get the updated expert table based on the workload information
-            _, _, new_placement = self.calculate_rebalance_experts(load_info, old_placement)
+        # Get the updated expert table based on the workload information
+        _, _, new_placement = self.calculate_rebalance_experts(load_info, old_placement)
 
-        if self.rank_id == 0 and not initial_repair:
+        if self.rank_id == 0:
             if self.multi_stage:
                 hotness = self._calculate_hotness(old_placement, load_info.sum(0))
             else:
@@ -116,29 +106,8 @@ class EplbWorker:
 
         if not torch.is_tensor(new_placement):
             new_placement = torch.tensor(new_placement)
-        if self.lplb_placement_repair:
-            # LPLB §P4：把再平衡输出修复到内核可映射拓扑（边图定向后单侧度≤2）。
-            # 全有或全无逐层进行；负载损伤最小的贪心交换；失败层原样保留。
-            # old_placement 传入用于满足 check_expert_placement 的槽位守恒
-            #（老专家在同 rank 内不得挪槽，否则该校验整层回退、修复白做）。
-            from vllm_ascend.eplb.lplb.placement_repair import repair_deployment
-
-            n_logical = self.old_expert_maps.shape[-1]
-            new_placement, repair_stats = repair_deployment(
-                new_placement,
-                n_logical,
-                load_info.to(torch.float32) if torch.is_tensor(load_info) else None,
-                old_deployment=old_placement,
-            )
-            logger.info(
-                "[eplb/worker] lplb %s placement repair: repaired=%s failed=%s swaps=%s",
-                "initial" if initial_repair else "rebalance",
-                repair_stats["layers_repaired"],
-                repair_stats["layers_failed"],
-                repair_stats["total_swaps"],
-            )
         self.check_expert_placement(old_placement, new_placement)
-        if self.heat_dump_dir and self.rank_id == 0 and not initial_repair:
+        if self.heat_dump_dir and self.rank_id == 0:
             self._dump_heat_cycle(load_info, old_placement, new_placement)
         new_expert_maps = self.local2global(new_placement)
         self.update_expert_map(new_expert_maps)
@@ -408,14 +377,12 @@ class EplbProcess:
         policy_type: int = 0,
         enable_d2d: bool = True,
         tp_size: int | None = None,
-        lplb_placement_repair: bool = False,
     ):
         """
         Args:
             shared_dict: Cross-process shared dict returned by Manager().dict()
             policy_type: Integer passed to PolicyFactory.generate_policy
             enable_d2d: Whether to enable D2D loading
-            lplb_placement_repair: LPLB §P4 放置修复开关（见 EplbWorker）
         """
         self.shared_dict = shared_dict
         self.policy_type = policy_type
@@ -429,11 +396,7 @@ class EplbProcess:
             self.policy_type,
             self.enable_d2d,
             tp_size=tp_size,
-            lplb_placement_repair=lplb_placement_repair,
         )
-
-    def request_initial_repair(self):
-        self.planner_q.put("initial_repair")
 
     def worker_process(self, planner_q, block_update_q):
         """
@@ -457,9 +420,7 @@ class EplbProcess:
             try:
                 request = planner_q.get()
 
-                packed_update_info = self.worker.do_update(
-                    initial_repair=request == "initial_repair"
-                )
+                packed_update_info = self.worker.do_update()
 
                 while True:
                     if not block_update_q.empty():

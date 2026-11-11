@@ -156,25 +156,10 @@ class EplbUpdator:
 
         return moe_load
 
-    def _apply_initial_placement_repair(self):
-        self.eplb_process.request_initial_repair()
-        update_info_all = self.eplb_process.block_update_q.get()
-        for update_info in update_info_all:
-            self._start_weight_update(update_info)
-            self.eplb_loader.update_expert_map_and_weight(self.reqs)
-
     def warm_up_eplb(self):
         logger.info("[eplb/updator] Starting EPLB warm-up, rank=%s, world_size=%s", self.rank_id, self.world_size)
         self.shared_dict["expert_maps"] = self.adaptor.get_global_expert_map()
         self.compute_and_set_moe_load()
-        if (
-            self.eplb_config.enable_lplb
-            and self.eplb_config.lplb_placement_repair
-            and self.expert_map_record_path is None
-        ):
-            logger.info("[eplb/updator] Starting initial LPLB placement repair")
-            self._apply_initial_placement_repair()
-            logger.info("[eplb/updator] Initial LPLB placement repair completed")
 
         src_tensor = torch.empty((1,), device=self.device)
 

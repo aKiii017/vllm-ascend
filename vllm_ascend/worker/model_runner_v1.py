@@ -579,10 +579,6 @@ class NPUModelRunner(GPUModelRunner):
                 policy_type=self.policy_type,
                 enable_d2d=True,
                 tp_size=self.parallel_config.tensor_parallel_size,
-                lplb_placement_repair=bool(
-                    getattr(eplb_config, "lplb_placement_repair", False)
-                    and getattr(eplb_config, "enable_lplb", False)
-                ),
             )
             self.process = self.eplb_process._launch_process()
             self.eplb_updator = EplbUpdator(eplb_config, self.eplb_loader, self.eplb_process, self.process)

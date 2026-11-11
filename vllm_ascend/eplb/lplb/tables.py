@@ -183,3 +183,125 @@ def build_layer_tables(
         c_vec=c_vec,
         in_scope=edge_of_expert >= 0,
     )
+
+
+# ---------------------------------------------------------------------------
+# 边朝向与可映射性判定（2026-11-11 自 placement_repair.py 迁入；repair 本身已抽离，
+# 见 lplb_repair.patch）。内核契约：r2o 每列是全排列 ⇒ 边二分图单侧度 ≤ MAX_SIDE_DEG。
+# 朝向是自由变量（LP 对原件/副本对称），定向可行 ⟺ 无向关联度平衡可定向。
+# ---------------------------------------------------------------------------
+
+# 定向可行性的单侧度上限（内核 G=8 实例化 D=2）
+MAX_SIDE_DEG = 2
+# 穷举定向的边数上限（2^E 代价）；超出走贪心
+_EXHAUSTIVE_MAX_EDGES = 12
+
+
+def edge_pairs_of_layer(
+    dep_layer: torch.Tensor,
+    n_logical: int,
+) -> tuple[list[tuple[int, int, int]], torch.Tensor]:
+    """逐层提取入域边（ndup==2 专家的两实例所在 rank 对）。
+
+    Args:
+        dep_layer: [G, S] int，逻辑专家 id 的部署表（SwiftBalance 输出格式）。
+        n_logical: 逻辑专家总数。
+
+    Returns:
+        edges: [(expert, r_a, r_b)]，无序 r_a < r_b（按 expert id 升序，确定性）；
+        ndup: [n_logical] int64，每逻辑专家实例数。
+    """
+    flat = dep_layer.reshape(-1).to(torch.int64)
+    ranks = torch.arange(dep_layer.shape[0], dtype=torch.int64).repeat_interleave(
+        dep_layer.shape[1]
+    )
+    ndup = torch.bincount(flat, minlength=n_logical)
+    edges: list[tuple[int, int, int]] = []
+    for e in range(n_logical):
+        if int(ndup[e]) != 2:
+            continue
+        rs = ranks[flat == e]
+        a, b = int(rs[0]), int(rs[1])
+        edges.append((e, min(a, b), max(a, b)))
+    return edges, ndup
+
+
+def _side_degrees(
+    pairs: list[tuple[int, int]], flips: list[int], ep_size: int
+) -> tuple[list[int], list[int]]:
+    """定向后的 (out_deg, in_deg)。flip=1 表示交换（r_b 作原件方）。"""
+    out_deg = [0] * ep_size
+    in_deg = [0] * ep_size
+    for (a, b), f in zip(pairs, flips):
+        o, c = (b, a) if f else (a, b)
+        out_deg[o] += 1
+        in_deg[c] += 1
+    return out_deg, in_deg
+
+
+def _deg_cost(out_deg: list[int], in_deg: list[int]) -> tuple[int, int]:
+    """(最大单侧度, 总违例量)；可行 ⇔ 最大单侧度 ≤ MAX_SIDE_DEG。"""
+    mx = max(max(out_deg), max(in_deg), 0)
+    viol = sum(max(0, d - MAX_SIDE_DEG) for d in out_deg + in_deg)
+    return mx, viol
+
+
+def orient_edges(
+    pairs: list[tuple[int, int]], ep_size: int
+) -> list[int] | None:
+    """求满足单侧度 ≤2 的定向；不可行返回 None。
+
+    返回 flips：flip[k]=1 表示第 k 条边交换朝向（pairs 中 r_b 作原件方）。
+    E ≤ 12 穷举（2^E，host 侧分钟级事件可忽略）；更大边集贪心（本项目
+    8 冗余部署恒走穷举）。多个可行解取最大单侧度最小者，再取字典序最小者
+    （确定性，AllGather 下各 rank 一致）。
+    """
+    n = len(pairs)
+    if n == 0:
+        return []
+    if n <= _EXHAUSTIVE_MAX_EDGES:
+        best: tuple[int, int, int] | None = None
+        best_mask = 0
+        for mask in range(1 << n):
+            flips = [(mask >> k) & 1 for k in range(n)]
+            out_deg, in_deg = _side_degrees(pairs, flips, ep_size)
+            mx, viol = _deg_cost(out_deg, in_deg)
+            key = (mx, viol, mask)
+            if best is None or key < best:
+                best = key
+                best_mask = mask
+        flips = [(best_mask >> k) & 1 for k in range(n)]
+        out_deg, in_deg = _side_degrees(pairs, flips, ep_size)
+        if _deg_cost(out_deg, in_deg)[0] <= MAX_SIDE_DEG:
+            return flips
+        return None
+    # 贪心兜底：全正向后迭代翻转以消违例
+    flips = [0] * n
+    for _ in range(4 * n + 8):
+        out_deg, in_deg = _side_degrees(pairs, flips, ep_size)
+        mx, viol = _deg_cost(out_deg, in_deg)
+        if mx <= MAX_SIDE_DEG:
+            return flips
+        # 找违例最重的 rank，翻它关联的、能降违例的一条边
+        worst_rank = max(range(ep_size), key=lambda r: out_deg[r] + in_deg[r])
+        improved = False
+        for k, (a, b) in enumerate(pairs):
+            if worst_rank not in (a, b):
+                continue
+            flips[k] ^= 1
+            o2, i2 = _side_degrees(pairs, flips, ep_size)
+            if _deg_cost(o2, i2)[1] < viol:
+                improved = True
+                break
+            flips[k] ^= 1
+        if not improved:
+            return None
+    out_deg, in_deg = _side_degrees(pairs, flips, ep_size)
+    return flips if _deg_cost(out_deg, in_deg)[0] <= MAX_SIDE_DEG else None
+
+
+def layer_mappable(dep_layer: torch.Tensor, n_logical: int, ep_size: int) -> bool:
+    """该层放置是否可被内核映射（含朝向优化后的判定）。"""
+    edges, _ = edge_pairs_of_layer(dep_layer, n_logical)
+    pairs = [(a, b) for _, a, b in edges]
+    return orient_edges(pairs, ep_size) is not None

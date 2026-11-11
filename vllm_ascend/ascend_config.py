@@ -289,7 +289,6 @@ class EplbConfig:
     lplb_debug: bool = False  # 逐次调用日志（含 NPU 同步点，仅功能/耗时验证期使用）
     lplb_use_npu_solve: bool = False  # LP 求解走 lplb_npu 内核（逻辑置换适配器）；扩展缺失/层不可映射自动回退 torch
     lplb_use_npu_count_map: bool = False  # count/map 也走内核（虚拟部署视图）；依赖 lplb_use_npu_solve，视图缺失自动回退 torch
-    lplb_placement_repair: bool = False  # 再平衡输出修复到内核可映射拓扑（§P4 放置侧方案）；仅 dynamic_eplb 下生效
     # Model Runner V2 only. Restricts which batch phase contributes to the
     # upstream EPLB expert-load window; any prefill request marks the batch
     # as prefill.

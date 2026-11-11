@@ -33,14 +33,7 @@ from vllm_ascend.eplb.lplb.npu_solve import (
     build_npu_view,
     kernel_available,
 )
-from vllm_ascend.eplb.lplb.placement_repair import (
-    edge_pairs_of_layer,
-    layer_mappable,
-    orient_edges,
-    repair_deployment,
-    repair_layer,
-)
-from vllm_ascend.eplb.lplb.tables import build_layer_tables
+from vllm_ascend.eplb.lplb.tables import build_layer_tables, orient_edges
 
 EP = 8
 N_SMS = 24
@@ -101,94 +94,6 @@ class TestOrientEdges(unittest.TestCase):
     def test_determinism(self):
         pairs = [(0, 1), (0, 2), (1, 3), (2, 4), (5, 6)]
         self.assertEqual(orient_edges(pairs, EP), orient_edges(pairs, EP))
-
-
-class TestPlacementRepair(unittest.TestCase):
-    """放置修复：度 8 病态 → 修复后可映射；不变量与确定性。"""
-
-    @staticmethod
-    def _pathological():
-        """8 条边全压 rank0↔rank7（复刻初始放置拓扑）：rank0 放专家 0-7 原件，
-        rank7 放其副本，rank1-6 各 8 个单实例专家。两侧度均 8 → 定向不可行。"""
-        dep = torch.zeros(EP, 8, dtype=torch.int64)
-        dep[0] = torch.arange(8)  # 专家 0-7 原件
-        for r in range(1, 7):
-            dep[r] = 8 + (r - 1) * 8 + torch.arange(8)  # 专家 8-55 单实例
-        dep[7] = torch.arange(8)  # 专家 0-7 副本
-        n_logical = 56
-        return dep, n_logical
-
-    def test_repair_pathological(self):
-        dep, n_logical = self._pathological()
-        heat = torch.rand(EP, 8)
-        self.assertFalse(layer_mappable(dep, n_logical, EP))
-        repaired, swaps, feasible = repair_layer(dep, n_logical, heat)
-        self.assertTrue(feasible)
-        self.assertGreater(swaps, 0)
-        self.assertLessEqual(swaps, 8)
-        self.assertTrue(layer_mappable(repaired, n_logical, EP))
-        # 不变量：逻辑多重集不变
-        self.assertTrue(
-            torch.equal(dep.flatten().sort().values, repaired.flatten().sort().values)
-        )
-        # 确定性
-        repaired2, swaps2, _ = repair_layer(dep, n_logical, heat)
-        self.assertTrue(torch.equal(repaired, repaired2))
-        self.assertEqual(swaps, swaps2)
-
-    def test_mappable_untouched(self):
-        # 本就满足度条件的放置：零交换原样返回
-        dep = torch.tensor(
-            [
-                [0, 4, 8, 12],
-                [0, 5, 9, 13],
-                [1, 6, 10, 14],
-                [1, 7, 11, 15],
-                [16, 20, 24, 28],
-                [17, 21, 25, 29],
-                [18, 22, 26, 30],
-                [19, 23, 27, 31],
-            ],
-            dtype=torch.int64,
-        )
-        # 专家 0: rank0+rank1；专家 1: rank2+rank3 → 两条边互不关联
-        n_logical = 32
-        repaired, swaps, feasible = repair_layer(dep, n_logical, None)
-        self.assertTrue(feasible)
-        self.assertEqual(swaps, 0)
-        self.assertTrue(torch.equal(dep, repaired))
-
-    def test_deployment_level(self):
-        # 多层批量修复 + stats（每层都是度 8 病态）
-        dep, n_logical = self._pathological()
-        dep = dep.unsqueeze(0).repeat(3, 1, 1)
-        heat = torch.rand(3, EP, 8)
-        out, stats = repair_deployment(dep, n_logical, heat)
-        self.assertEqual(stats["layers_failed"], 0)
-        self.assertEqual(stats["layers_repaired"], 3)
-        self.assertGreater(stats["total_swaps"], 0)
-        for layer in range(3):
-            self.assertTrue(layer_mappable(out[layer], n_logical, EP))
-
-    def test_check3_slot_conservation(self):
-        # 提供 old_layer 时：修复不得把老放置里就在某 rank 的专家挪到同 rank
-        # 其他槽位（否则 eplb_worker.check_expert_placement 整层回退，修复白做）
-        old, n_logical = self._pathological()
-        # 模拟一次再平衡后的新放置（与 old 不同的槽位安排）：把 rank6/7 部分槽对调
-        new = old.clone()
-        new[6], new[7] = old[7].clone(), old[6].clone()  # 制造 new≠old 的基底
-        heat = torch.rand(EP, 8)
-        repaired, swaps, feasible = repair_layer(new, n_logical, heat, old_layer=old)
-        self.assertTrue(feasible)
-        # 逐 rank 校验 check3：老放置里在该 rank 的专家，新放置里若仍在该 rank，
-        # 槽位必须一致
-        for r in range(EP):
-            nr, orr = repaired[r], old[r]
-            mask = torch.isin(nr, orr)
-            self.assertTrue(
-                torch.equal(nr[mask], orr[mask]),
-                f"rank {r}: check3 violated",
-            )
 
 
 class TestCountMapKernel(unittest.TestCase):

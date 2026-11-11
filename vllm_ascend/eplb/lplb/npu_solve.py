@@ -31,7 +31,7 @@ count/map 仍走已验证的 torch 路径（§4.1/§4.3），数值等价性不�
 逐层可映射条件（不满足则返回 None，planner 回退 torch 求解）：
 1. ep_size == 8（当前部署；内核另有 (16,2)/(32,x) 实例化可扩展）
 2. 边二分图（原件 rank × 副本 rank）**定向后**单侧最大度 ≤ 2 → 可 2-染色成全
-   排列 r2o。朝向是自由变量（LP 对原件/副本对称）：placement_repair.orient_edges
+   排列 r2o。朝向是自由变量（LP 对原件/副本对称）：tables.orient_edges
    穷举最优定向，判据等价于"每 rank 无向关联边数 ≤4"（§P4）
 3. 固定槽容量：rank 内 单实例专家数 + 出域专家占位数 ≤ 32-D
 
@@ -47,7 +47,7 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_ascend.eplb.lplb.placement_repair import orient_edges
+from vllm_ascend.eplb.lplb.tables import orient_edges  # 自 placement_repair 迁入（repair 已抽离）
 from vllm_ascend.eplb.lplb.tables import LayerTables
 
 # 内核固定常量（solve_plugin.cpp / solve_launch.h）
