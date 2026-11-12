@@ -88,6 +88,7 @@ class LplbPlanner:
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
         self.npu_views: dict[int, "NpuSolveView"] = {}
         self._wk_buffer: torch.Tensor | None = None  # [max N_LOGICAL] int32，solve 输入复用缓冲（按内核几何取前缀）
+        self._ar_buffer: torch.Tensor | None = None  # [n_logical] int32，all_reduce 复用缓冲（省每层 clone 分配；hist 本地值 map/log 仍要用）
         self._npu_avail: torch.Tensor | None = None  # int32 标量，内核原地累计可用组数
         self._npu_solve_calls = 0  # host 侧调用计数（配合 _npu_avail 求失败率）
         self._last_debug: dict = {}  # 逐次调试信息（torch 路径在 _solve 写，内核路径在 _solve_npu 写）
@@ -214,6 +215,9 @@ class LplbPlanner:
         self.device = first.log2phy.device
         self.solve_count = torch.zeros((), dtype=torch.int64, device=self.device)
         self.avail_fail_count = torch.zeros((), dtype=torch.int64, device=self.device)
+        self._ar_buffer = torch.zeros(
+            first.log2phy.numel(), dtype=torch.int32, device=self.device
+        )
         if self.use_npu_solve:
             self._wk_buffer = torch.zeros(
                 max(g["n_logical"] for g in _KERNEL_GEOMETRY.values()),
@@ -340,7 +344,7 @@ class LplbPlanner:
             hist = torch.bincount(flat, minlength=tables.n_logical).to(torch.int32)
         w_hist = hist
         if need_all_reduce:
-            w_hist = hist.clone()
+            w_hist = self._ar_buffer[: hist.numel()].copy_(hist)
             # ep_group 是 vllm GroupCoordinator(Patch)，torch.distributed 只接受
             # 底层已注册的 ProcessGroup（device_group，HCCL）
             pg = getattr(ep_group, "device_group", ep_group)
