@@ -86,6 +86,10 @@ class LplbPlanner:
         self._last_stat_log = 0.0  # 上次汇总日志的 monotonic 时刻
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
+        # solve 内核精化起点（1=每步精化，5=仅末步精化省 ~40% solve 耗时）；
+        # 仅当加载的 lplb_npu 扩展 schema 支持该参数时透传（旧 .so 四参兼容）
+        self._refine_from: int = min(5, max(1, int(getattr(eplb_config, "lplb_refine_from", 1))))
+        self._solve_extra: tuple = ()
         self.npu_views: dict[int, "NpuSolveView"] = {}
         self._wk_buffer: torch.Tensor | None = None  # [max N_LOGICAL] int32，solve 输入复用缓冲（按内核几何取前缀）
         self._ar_buffer: torch.Tensor | None = None  # [n_logical] int32，all_reduce 复用缓冲（省每层 clone 分配；hist 本地值 map/log 仍要用）
@@ -95,6 +99,18 @@ class LplbPlanner:
         if self.use_npu_solve and not kernel_available():
             logger.warning("[lplb] lplb_use_npu_solve=true 但 lplb_npu 扩展不可用，回退 torch solve")
             self.use_npu_solve = False
+        if self.use_npu_solve:
+            try:
+                n_args = len(torch.ops.lplb_npu.solve.default._schema.arguments)
+            except Exception:  # noqa: BLE001 —— 老扩展无该属性按四参处理
+                n_args = 4
+            if n_args >= 5:
+                self._solve_extra = (self._refine_from,)
+            elif self._refine_from != 1:
+                logger.warning(
+                    "[lplb] lplb_refine_from=%d 需要新版 lplb_npu 扩展（五参 schema），"
+                    "当前扩展不支持，按 1（每步精化）运行", self._refine_from,
+                )
         # count/map 内核档（§P4）：虚拟部署视图（NpuMapView），依赖 solve 视图的
         # 定向+染色簿记；solve 视图不存在时自动整层回退 torch count/map
         self.use_npu_count_map: bool = bool(
@@ -505,6 +521,7 @@ class LplbPlanner:
             view.r2o,
             view.phy2log,
             self._npu_avail,
+            *self._solve_extra,
         )
         if self.debug:
             # 内核不暴露 m/d_max/resid/x_M；avail 读计数器增量（debug 才付同步代价）
