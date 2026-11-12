@@ -156,7 +156,7 @@ class LplbPlanner:
                     continue
                 next_stat = now + _STAT_LOG_INTERVAL_S
                 self._last_stat_log = now
-                if not self._gate_open() and not self._token_hist_enabled:
+                if not self._gate_open():
                     continue
                 self._log_stats_once()
             except Exception:
@@ -200,9 +200,11 @@ class LplbPlanner:
             )
         token_info = ""
         if self._token_hist_enabled:
+            # 后台线程拷贝小快照，避免与 forward 的计数更新交错；
+            # 不读取任何 device 张量，不引入额外同步点。
             token_info = (
                 f" token_min={self.token_min} token_max={self.token_max}"
-                f" token_hist={self.token_hist}"
+                f" token_hist={dict(self.token_hist)}"
             )
         logger.info(
             "[lplb] stats: solve=%d avail_fail=%d(%.3f%%) out_of_scope=%d gate_reject=%s%s%s",
