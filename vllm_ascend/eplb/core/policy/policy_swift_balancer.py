@@ -27,6 +27,11 @@ class DynamicTable:
 
 
 class SwiftBalanceEplb(EplbPolicy):
+    #: LPLB 兼容上限：路由级 LPLB 的成对边模型要求每逻辑专家最多 2 个实例
+    #: （npu_solve 内核几何约束）。冗余槽分散给不同的热专家（每个最多 1 个
+    #: 副本），而不是把最热专家复制 3-4 份。
+    kMaxInstancesPerExpert: int = 2
+
     def __init__(self):
         self.num_layers: int = 0
         self.num_original_experts: int = 0
@@ -203,7 +208,7 @@ class SwiftBalanceEplb(EplbPolicy):
                 expert_id, original_weight = target_expert
 
                 current_redundancy = redundant_assignments[expert_id] + 1
-                if current_redundancy < num_ranks:
+                if current_redundancy < self.kMaxInstancesPerExpert:
                     new_avg_weight = original_weight * (current_redundancy + 1) / (current_redundancy + 2)
 
                     redundant_assignments[expert_id] += 1
