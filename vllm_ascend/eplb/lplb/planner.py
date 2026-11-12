@@ -84,12 +84,6 @@ class LplbPlanner:
         self.gate_file: str = os.environ.get("LPLB_ASCEND_GATE_FILE", "")
         self._gate_cache: tuple[float, bool] = (0.0, True)
         self._last_stat_log = 0.0  # 上次汇总日志的 monotonic 时刻
-        # 可选 token 分布探针：LPLB_TOKEN_HIST=1 时，仅 layer 0 统计 T=topk_ids.shape[0]
-        # 的二进制分桶（无 device 同步、无逐次日志），用于按真实分片语义标定门限。
-        self._token_hist_enabled = os.environ.get("LPLB_TOKEN_HIST", "") == "1"
-        self.token_hist: dict[str, int] = {}
-        self.token_min: int | None = None
-        self.token_max: int | None = None
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
         self.npu_views: dict[int, "NpuSolveView"] = {}
@@ -174,17 +168,6 @@ class LplbPlanner:
             state = True  # 缺文件/读失败视为开（与初始化默认一致）
         self._gate_cache = (time.monotonic(), state)
 
-    def _record_token_count(self, n: int) -> None:
-        """记录一个 layer-0 token 数样本（仅探针开启时调用）。"""
-        self.token_min = n if self.token_min is None else min(self.token_min, n)
-        self.token_max = n if self.token_max is None else max(self.token_max, n)
-        if n <= 1:
-            key = "<=1"
-        else:
-            upper = 1 << (n - 1).bit_length()
-            key = f"{upper // 2 + 1}-{upper}" if upper > 2 else "2"
-        self.token_hist[key] = self.token_hist.get(key, 0) + 1
-
     def _log_stats_once(self) -> None:
         """读计数器并写一行汇总日志。覆盖：门控拒绝原因分布（LPLB 为何不触发）、
         求解次数、avail 失败率、出域专家总数。device 计数器仅此处 .item() 同步。"""
@@ -198,23 +181,14 @@ class LplbPlanner:
             kernel_info = (
                 f" kernel_solve={self._npu_solve_calls} kernel_avail_fail={kernel_fail}"
             )
-        token_info = ""
-        if self._token_hist_enabled:
-            # 后台线程拷贝小快照，避免与 forward 的计数更新交错；
-            # 不读取任何 device 张量，不引入额外同步点。
-            token_info = (
-                f" token_min={self.token_min} token_max={self.token_max}"
-                f" token_hist={dict(self.token_hist)}"
-            )
         logger.info(
-            "[lplb] stats: solve=%d avail_fail=%d(%.3f%%) out_of_scope=%d gate_reject=%s%s%s",
+            "[lplb] stats: solve=%d avail_fail=%d(%.3f%%) out_of_scope=%d gate_reject=%s%s",
             solve,
             avail_fail,
             avail_fail / solve * 100 if solve else 0.0,
             self.out_of_scope_experts,
             self.gate_reject,
             kernel_info,
-            token_info,
         )
 
     def metrics(self) -> dict[str, float]:
@@ -669,8 +643,6 @@ def lplb_redirect(layer, topk_ids: torch.Tensor, in_profile_run: bool) -> torch.
     if planner is None:
         return None
     # 周期 stats 汇总已由 planner 后台线程负责，高频路径零调用
-    if planner._token_hist_enabled and layer.eplb_layer_index == 0:
-        planner._record_token_count(topk_ids.shape[0])
     reason = None
     if in_profile_run:
         reason = "profile_run"
