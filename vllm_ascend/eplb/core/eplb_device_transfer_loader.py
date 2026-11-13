@@ -35,6 +35,7 @@ class D2DExpertWeightLoader:
         self.updated_expert_map = None
         self.updated_log2phy_map = None
         self.updated_lplb_global_map = None  # LPLB 边缘表重建输入（全局放置表）
+        self.updated_lplb_heat = None  # 边子集抽取权重（逐逻辑专家热度）
         self.layer_id = -1  # layer id to be updated
         self.state = ExpertWeightUpdateState.WAITING
         self.recv_expert_list = []
@@ -83,8 +84,9 @@ class D2DExpertWeightLoader:
     def set_log2phy_map(self, log2phy_map):
         self.updated_log2phy_map = log2phy_map
 
-    def set_lplb_global_map(self, global_expert_map):
+    def set_lplb_global_map(self, global_expert_map, heat=None):
         self.updated_lplb_global_map = global_expert_map
+        self.updated_lplb_heat = heat
 
     def asyn_expert_weight_transfer(self, reqs):
         # Only when send/recv tasks are parsed into self.comm_op_list, d2d send/recv tasks can be launched
@@ -120,8 +122,11 @@ class D2DExpertWeightLoader:
 
         # LPLB 边缘表随放置更新同步重建（取更新后的 log2phy）
         if self.updated_lplb_global_map is not None:
-            self.eplb_adaptor.update_lplb_tables(self.layer_id, self.updated_lplb_global_map)
+            self.eplb_adaptor.update_lplb_tables(
+                self.layer_id, self.updated_lplb_global_map, self.updated_lplb_heat
+            )
             self.updated_lplb_global_map = None
+            self.updated_lplb_heat = None
 
         # update expert weight
         buffer_tensor_id = 0

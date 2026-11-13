@@ -116,7 +116,7 @@ class EplbWorker:
         self.old_expert_maps = new_expert_maps
         logger.debug("[eplb/worker] EPLB Process compute complete")
 
-        packed_update_info = self.pack_update_info(update_info)
+        packed_update_info = self.pack_update_info(update_info, load_info)
 
         return packed_update_info
 
@@ -302,7 +302,7 @@ class EplbWorker:
 
         return placement_global
 
-    def pack_update_info(self, update_info_generator):
+    def pack_update_info(self, update_info_generator, load_info=None):
         """
         Pack a list of update info tuples for efficient IPC.
         """
@@ -314,6 +314,14 @@ class EplbWorker:
         # LPLB 边缘表重建需要全局放置表（本 rank 行不足以确定副本位置）；
         # 与放置更新同包携带，分钟级事件，payload 可忽略
         global_maps = []
+        # LPLB 边子集抽取权重：逐层逐逻辑专家热度（与 EPLB 决策同源的聚合
+        # 统计，全 rank 一致 → 抽取决策一致，视图跨 rank 相同）
+        heats: list[list[float] | None] = []
+        if load_info is not None:
+            load = load_info.sum(0) if self.multi_stage else load_info
+            load = load.cpu().numpy() if torch.is_tensor(load) else np.array(load)
+        else:
+            load = None
 
         for send_info, recv_info, new_expert_map, layer_id in update_info_generator:
             send_info_this_rank = send_info.get(self.rank_id, [])
@@ -333,7 +341,15 @@ class EplbWorker:
 
             layer_ids.append(layer_id)
 
-        return list(zip(send_all, recv_all, maps, log2phy_all, layer_ids, global_maps))
+            if load is not None:
+                n_logical = int(new_expert_map.max().item()) + 1
+                heat = numpy.zeros(n_logical, dtype=load.dtype)
+                numpy.add.at(heat, new_expert_map.numpy().reshape(-1), load[layer_id].reshape(-1))
+                heats.append(heat.tolist())
+            else:
+                heats.append(None)
+
+        return list(zip(send_all, recv_all, maps, log2phy_all, layer_ids, global_maps, heats))
 
     @staticmethod
     def _compute_imbalance(deployment_all_layer, hotness_all_layer: np.ndarray, return_list: bool = False):

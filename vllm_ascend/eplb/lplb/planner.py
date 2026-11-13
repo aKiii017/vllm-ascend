@@ -46,7 +46,12 @@ from vllm_ascend.eplb.lplb.npu_solve import (
     build_npu_view,
     kernel_available,
 )
-from vllm_ascend.eplb.lplb.tables import FALLBACK_RATIO, LayerTables, build_layer_tables
+from vllm_ascend.eplb.lplb.tables import (
+    FALLBACK_RATIO,
+    LayerTables,
+    build_layer_tables,
+    reduce_to_mappable,
+)
 
 # Dikin 迭代常数（§4.2，更新形式与 minilp.cu 对齐：d = x∘g 乘性更新）
 _STEP_FACTOR = 0.999  # 步长系数：α = 0.999 / d_max
@@ -260,11 +265,26 @@ class LplbPlanner:
         layer_id: int,
         global_expert_map: torch.Tensor,
         log2phy: torch.Tensor | None = None,
+        heat: torch.Tensor | None = None,
     ) -> None:
         """放置刷新时重建单层边缘表（host 侧构建后下发，分钟级事件）。
 
         log2phy 缺省时从层模块取当前值（与下发链路同源，保证一致）。
+        heat：EPLB 重放置时的逐逻辑专家热度（全 rank 一致），作为合法边
+        子集抽取的权重——放置不可定向时按它贪心丢冷边（死副本语义），
+        保证任意 EPLB 放置下内核视图可用，无需引导放置表。
         """
+        reduced_map, n_dropped, n_total = (
+            reduce_to_mappable(global_expert_map, log2phy, heat) if log2phy is not None
+            else (global_expert_map, 0, 0)
+        )
+        if n_dropped:
+            logger.info(
+                "[lplb] layer=%s 放置不可定向 → 边子集抽取：丢 %d/%d 条边"
+                "（死副本，流量走静态绑定）",
+                layer_id, n_dropped, n_total,
+            )
+            global_expert_map = reduced_map
         tables = build_layer_tables(global_expert_map, log2phy)
         if tables.n_edges == 0:
             # 无入域边：该层退化为纯静态绑定

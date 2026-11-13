@@ -27,6 +27,8 @@ count/map 仍走已验证的 torch 路径（§4.1/§4.3），数值等价性不�
 - phy2log：1-D int32 值域 [0,256)；每 rank 布局 =
   [D 个均衡原件槽][32-D 个固定槽][D 个副本槽]
 - G=8 时 D ∈ {1,2}（模板实例化）；G × n_phy ≤ 512；每逻辑专家 ≤2 实例
+- 值域校验在本适配器构建期做（见 build_npu_view/build_map_view 的断言）；
+  plugin 热路径不做 D2H 校验（2026-11-13 起，性能：~380µs/层 + 失步源）
 
 逐层可映射条件（不满足则返回 None，planner 回退 torch 求解）：
 1. ep_size ∈ {8, 16}（按 _KERNEL_GEOMETRY 选内核几何；EP16 需 (16,2)@512 构建）
@@ -214,6 +216,13 @@ def build_npu_view(tables: LayerTables) -> NpuSolveView | None:
         wk_src.append(e64)
         wk_scale.append(float(tables.f_mat[r64, e64]))
 
+    # 值域断言（host 一次性）：solve plugin 不再每调用做 D2H 校验（~380µs/层
+    # 的队列排空 + rank 间失步源），改由本构建期保证内核索引安全。
+    assert int(r2o.min()) >= 0 and int(r2o.max()) < G, "r2o 值域 [0, group_size) 越界"
+    assert int(phy2log.min()) >= 0 and int(phy2log.max()) < n_log, (
+        f"phy2log 值域 [0, {n_log}) 越界"
+    )
+
     return NpuSolveView(
         dup=dup,
         r2o=r2o,
@@ -309,6 +318,12 @@ def build_map_view(tables: LayerTables, view: NpuSolveView) -> NpuMapView | None
         out_translate[(fake // local) * n_local + fake % local] = int(
             tables.log2phy_static[e]
         )
+
+    # 值域断言（host 一次性，与 solve 视图同理——plugin 热路径不再做 D2H 校验）
+    assert int(phy2log.min()) >= 0 and int(phy2log.max()) < n_log, (
+        f"map phy2log 值域 [0, {n_log}) 越界"
+    )
+    assert int(o2r.min()) >= 0 and int(o2r.max()) < G, "o2r 值域 [0, group_size) 越界"
 
     return NpuMapView(
         log2fake=log2fake,

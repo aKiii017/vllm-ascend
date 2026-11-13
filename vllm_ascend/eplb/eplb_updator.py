@@ -104,11 +104,14 @@ class EplbUpdator:
         self.eplb_process.planner_q.put(1)
 
     def _start_weight_update(self, update_info):
-        (expert_send_info, expert_recv_info, updated_expert_map, log2phy_map, layer_id, global_expert_map) = update_info
+        (expert_send_info, expert_recv_info, updated_expert_map, log2phy_map, layer_id, global_expert_map, lplb_heat) = update_info
         log2phy_map_this_rank = torch.from_numpy(numpy.array(log2phy_map))
         self.eplb_loader.set_log2phy_map(log2phy_map_this_rank)
         updated_expert_map_this_rank = torch.from_numpy(numpy.array(updated_expert_map))
-        self.eplb_loader.set_lplb_global_map(torch.from_numpy(numpy.array(global_expert_map)))
+        lplb_heat_t = (
+            torch.tensor(lplb_heat, dtype=torch.float32) if lplb_heat is not None else None
+        )
+        self.eplb_loader.set_lplb_global_map(torch.from_numpy(numpy.array(global_expert_map)), lplb_heat_t)
         self.eplb_loader.generate_expert_d2d_transfer_task(
             expert_send_info,
             expert_recv_info,

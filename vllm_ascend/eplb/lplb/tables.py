@@ -305,3 +305,100 @@ def layer_mappable(dep_layer: torch.Tensor, n_logical: int, ep_size: int) -> boo
     edges, _ = edge_pairs_of_layer(dep_layer, n_logical)
     pairs = [(a, b) for _, a, b in edges]
     return orient_edges(pairs, ep_size) is not None
+
+
+# ---------------------------------------------------------------------------
+# 合法边子集抽取（2026-11-13，适配层放宽）：任意 EPLB 放置 → 内核几何。
+#
+# 背景：SwiftBalancer 自由放置的边二分图无向关联度 3-7，超出内核 r2o 单侧度
+# ≤2 的契约 → build_npu_view 整层返回 None（26/26 层不可映射）。方案：放不下
+# 就按热度贪心丢冷边（离线实测 4 张真实放置表：骑载负载保留 98.2-98.8%，
+# 丢的全是冷边）。丢边语义 = 死副本：物理部署不动，LPLB 不骑该边，流量全走
+# 静态绑定（log2phy 不变，行为与"该副本不存在"一致）。
+#
+# 实现取道 global_expert_map 层面：丢弃 = 在 map 克隆上抹掉该专家"非静态
+# 绑定侧"的槽位，重跑 build_layer_tables 自动降级为单实例固定专家
+# （f_mat[静态 rank]=1.0，路由完全不变），全部 LP 表结构无需手术。
+# ---------------------------------------------------------------------------
+
+
+def reduce_to_mappable(
+    global_expert_map: torch.Tensor,
+    log2phy_static: torch.Tensor,
+    heat: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, int, int]:
+    """放置表合法边子集抽取：不可定向时按热度贪心丢冷边直到 orient 可行。
+
+    Args:
+        global_expert_map: [ep_size, n_logical]，值 = 局部槽位号，未放置 -1
+            （build_layer_tables 同格式，不会被修改）。
+        log2phy_static: [n_logical]，逻辑 → 全局物理 id 静态绑定（死副本
+            语义的路由基准：保留静态绑定侧，抹另一侧）。
+        heat: [≥n_logical] 数值向量，逐逻辑专家热度（EPLB 聚合统计，全 rank
+            一致）；None 时均匀权重（保留边数最大化）。
+
+    Returns:
+        (reduced_map, n_dropped, n_total_edges)：reduced_map 为克隆修改后的
+        [ep_size, n_logical]；调用方用它替代原 map 走 build_layer_tables。
+    """
+    m = global_expert_map.to(torch.int64).cpu().clone()
+    ep_size, n_logical = m.shape
+    log2phy = log2phy_static.to(torch.int64).cpu()
+    slots_per_rank = int((global_expert_map[0] != -1).sum().item())
+    weight = (
+        heat.detach().cpu().float().flatten()[:n_logical]
+        if heat is not None
+        else torch.ones(n_logical)
+    )
+
+    def pair_list() -> list[tuple[int, int, int]]:
+        placed = m != -1
+        ndup = placed.sum(dim=0)
+        out: list[tuple[int, int, int]] = []
+        for e in range(n_logical):
+            if int(ndup[e].item()) != 2:
+                continue
+            rs = placed[:, e].nonzero(as_tuple=True)[0].tolist()
+            out.append((e, min(rs), max(rs)))
+        return out
+
+    def erase_non_static(e: int, a: int, b: int) -> bool:
+        """抹掉 e 的非静态绑定侧；静态绑定不在两端（病态放置）时不动，返回 False。"""
+        static_phy = int(log2phy[e].item())
+        phy_a = a * slots_per_rank + int(m[a, e].item())
+        phy_b = b * slots_per_rank + int(m[b, e].item())
+        if static_phy == phy_a and static_phy != phy_b:
+            m[b, e] = -1
+        elif static_phy == phy_b and static_phy != phy_a:
+            m[a, e] = -1
+        else:
+            return False
+        return True
+
+    pairs = pair_list()
+    n_total = len(pairs)
+    n_dropped = 0
+    while pairs:
+        pair_only = [(a, b) for _, a, b in pairs]
+        if orient_edges(pair_only, ep_size) is not None:
+            break
+        # 丢最热拥堵 rank 上的最冷边（热度同权时按专家 id，确定性）
+        deg = [0] * ep_size
+        for _, a, b in pairs:
+            deg[a] += 1
+            deg[b] += 1
+        worst = max(range(ep_size), key=lambda r: deg[r])
+        cands = sorted(
+            (p for p in pairs if worst in (p[1], p[2])),
+            key=lambda p: (float(weight[p[0]].item()), p[0]),
+        )
+        erased = next((p for p in cands if erase_non_static(*p)), None)
+        if erased is None:
+            # 拥堵 rank 无可安全丢弃的边 → 全局最冷兜底
+            cands = sorted(pairs, key=lambda p: (float(weight[p[0]].item()), p[0]))
+            erased = next((p for p in cands if erase_non_static(*p)), None)
+        if erased is None:
+            break  # 全部病态：放弃抽取，交由 build_npu_view 返回 None 走 torch
+        n_dropped += 1
+        pairs = pair_list()
+    return m, n_dropped, n_total
