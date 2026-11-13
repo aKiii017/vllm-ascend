@@ -137,7 +137,12 @@ class EplbUpdator:
                 self.compute_and_set_moe_load()
                 self.wakeup_eplb_worker()
 
-        if self.update_expert_weight_flag() and self.expert_map_record_path is None:
+        # 2026-11-13：去掉 expert_map_record_path is None 的门控。原逻辑设了
+        # record path 就不执行 transfer 收尾 → D2D 更新永久卡在 on-going，
+        # 放置从不真正应用（导出的 map 只是 worker 侧纸面放置——1112 至今
+        # 所有"重放置"均未落地，LPLB 视图停留初始放置的根因）。record path
+        # 只控制周期性导出（update_iteration），不应禁用在线更新。
+        if self.update_expert_weight_flag():
             self.eplb_loader.update_expert_map_and_weight(self.reqs)
 
         # One circle of eplb update includes expert_heat_collection_interval + algorithm_execution_interval
