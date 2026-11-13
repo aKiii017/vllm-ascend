@@ -348,12 +348,17 @@ class EplbWorker:
             heat_layer: list[float] | None = None
             if load is not None:
                 try:
-                    idx = new_expert_map.numpy().reshape(-1)
-                    vals = np.asarray(load[layer_id]).reshape(-1)
-                    if idx.size == vals.size:
-                        n_logical = int(new_expert_map.max().item()) + 1
-                        heat = np.zeros(n_logical, dtype=vals.dtype)
-                        np.add.at(heat, idx, vals)
+                    vals = np.asarray(load[layer_id])
+                    cmap = new_expert_map.numpy()
+                    # SwiftBalancer 契约：workload [G, 路由槽数]，放置 [G, 槽总数]
+                    # （含冗余槽）；列号同源（局部槽位序）。尺寸一致全量散射，
+                    # workload 窄一格时散射前若干槽（冗余槽无计数器=贡献 0）。
+                    if vals.ndim == 2 and vals.shape[0] == cmap.shape[0] and vals.shape[1] <= cmap.shape[1]:
+                        idx = cmap[:, : vals.shape[1]].reshape(-1)
+                        v = vals.reshape(-1)
+                        n_logical = int(cmap.max()) + 1
+                        heat = np.zeros(n_logical, dtype=v.dtype)
+                        np.add.at(heat, idx, v)
                         heat_layer = heat.tolist()
                 except Exception:
                     heat_layer = None
