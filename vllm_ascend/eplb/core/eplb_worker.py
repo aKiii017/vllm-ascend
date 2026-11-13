@@ -341,13 +341,23 @@ class EplbWorker:
 
             layer_ids.append(layer_id)
 
+            # LPLB 抽取权重：负载计数口径与放置槽位数可能不一致（moe_load 按
+            # 每 rank 路由专家计，不含冗余槽位）——尺寸不匹配或任何异常都退
+            # 化为 None（均匀权重）。此数据是辅助性的，绝不允许它崩掉 EPLB
+            # worker（worker 崩在权重更新流程中会把引擎挂死，18:15 实录）。
+            heat_layer: list[float] | None = None
             if load is not None:
-                n_logical = int(new_expert_map.max().item()) + 1
-                heat = np.zeros(n_logical, dtype=load.dtype)
-                np.add.at(heat, new_expert_map.numpy().reshape(-1), load[layer_id].reshape(-1))
-                heats.append(heat.tolist())
-            else:
-                heats.append(None)
+                try:
+                    idx = new_expert_map.numpy().reshape(-1)
+                    vals = np.asarray(load[layer_id]).reshape(-1)
+                    if idx.size == vals.size:
+                        n_logical = int(new_expert_map.max().item()) + 1
+                        heat = np.zeros(n_logical, dtype=vals.dtype)
+                        np.add.at(heat, idx, vals)
+                        heat_layer = heat.tolist()
+                except Exception:
+                    heat_layer = None
+            heats.append(heat_layer)
 
         return list(zip(send_all, recv_all, maps, log2phy_all, layer_ids, global_maps, heats))
 
