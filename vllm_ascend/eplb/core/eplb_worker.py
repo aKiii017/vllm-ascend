@@ -343,8 +343,8 @@ class EplbWorker:
 
             if load is not None:
                 n_logical = int(new_expert_map.max().item()) + 1
-                heat = numpy.zeros(n_logical, dtype=load.dtype)
-                numpy.add.at(heat, new_expert_map.numpy().reshape(-1), load[layer_id].reshape(-1))
+                heat = np.zeros(n_logical, dtype=load.dtype)
+                np.add.at(heat, new_expert_map.numpy().reshape(-1), load[layer_id].reshape(-1))
                 heats.append(heat.tolist())
             else:
                 heats.append(None)
