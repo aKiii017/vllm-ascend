@@ -48,7 +48,12 @@ class FlowAwareEplb(SwiftBalanceEplb):
     def _split_home_and_copy_slots(
         cur_layer_deployment: np.ndarray,
     ) -> tuple[dict[int, list[int]], list[tuple[int, int]]]:
-        """SwiftBalancer 同款扫描序（槽位主序）：每专家首现位为原件，其余为副本槽。
+        """rank 主序扫描：每专家首现位为原件，其余为副本槽。
+
+        扫描序与 tables.py 原件判定一致（物理 id 最小 = rank 序优先）——
+        槽位主序（SwiftBalancer statistics 同款）在对齐重排后会把边方向
+        翻转，导致某 rank 被误判为双副本槽、下一轮导出装不下（跨轮结构
+        不稳定）。rank 主序下原件归属只由 rank 序决定，跨轮稳定。
 
         Returns:
             home_slots: rank -> 原件槽位列表
@@ -58,8 +63,8 @@ class FlowAwareEplb(SwiftBalanceEplb):
         home_slots: dict[int, list[int]] = defaultdict(list)
         copy_slots: list[tuple[int, int]] = []
         seen: set[int] = set()
-        for slot in range(num_slots):
-            for rank in range(num_ranks):
+        for rank in range(num_ranks):
+            for slot in range(num_slots):
                 expert_id = int(cur_layer_deployment[rank][slot])
                 if expert_id in seen:
                     copy_slots.append((rank, slot))
@@ -91,11 +96,14 @@ class FlowAwareEplb(SwiftBalanceEplb):
         self,
         home_slots: dict[int, list[int]],
         cur_layer_deployment: np.ndarray,
-        per_inst: np.ndarray,
-        counts: np.ndarray,
+        cur_layer_workload: np.ndarray,
+        frozen: set[int] = frozenset(),
     ) -> list[tuple[int, int, float]]:
-        """每 rank 选 top-1 导出专家（实例数 <上限 中最热）。
+        """每 rank 选 top-1 导出专家（原件热度最高者）。
 
+        不按输入表实例数过滤——副本槽全量重分配后输入计数不代表输出状态
+        （输入里已复制的专家，其副本槽被释放后同样可导出）。仅 kept 旧边
+        的专家（frozen）在输出中保持 2 实例，不得再导出。
         原件唯一 → 各 rank 候选天然互不相同，无跨 rank 冲突。
         Returns: [(home_rank, expert_id, heat)]，热度降序、expert_id 升序（确定性）。
         """
@@ -104,9 +112,9 @@ class FlowAwareEplb(SwiftBalanceEplb):
             best: tuple[tuple[float, int], int] | None = None
             for slot in sorted(home_slots[rank]):
                 expert_id = int(cur_layer_deployment[rank][slot])
-                if counts[expert_id] >= self.kMaxInstancesPerExpert:
+                if expert_id in frozen:
                     continue
-                key = (-float(per_inst[expert_id]), expert_id)
+                key = (-float(cur_layer_workload[expert_id]), expert_id)
                 if best is None or key < best[0]:
                     best = (key, expert_id)
             if best is not None:
@@ -176,6 +184,11 @@ class FlowAwareEplb(SwiftBalanceEplb):
                 edge_add(*edge)
                 kept.add(pos)
 
+        # kept 边的专家输出中保持 2 实例，不得再被导出（会叠成 3 实例）。
+        # 仅导出数 < 副本槽数的退化场景会出现；受影响的 rank 本轮放弃导出。
+        kept_experts = {int(cur_layer_deployment[r][s]) for r, s in kept}
+        exports = [x for x in exports if x[1] not in kept_experts]
+
         assignment: dict[int, tuple[int, int]] = {}
         ordered = sorted(exports, key=lambda x: (-x[2], x[1]))
         pool = [
@@ -193,7 +206,9 @@ class FlowAwareEplb(SwiftBalanceEplb):
                 return True
             home, expert_id, heat = ordered[i]
             used = set(assignment.values())
-            for rank, slot in sorted(pool, key=lambda rs: (loads[rs[0]], rs[0], rs[1])):
+            # 同投影负载下优先 rank 更高的落点：副本落在更高 rank 时原件
+            # （物理 id 小侧=静态绑定侧）留在 home，出口信用不翻转
+            for rank, slot in sorted(pool, key=lambda rs: (loads[rs[0]], rs[0] < home, rs[0], rs[1])):
                 if (rank, slot) in used or rank == home or not budget_ok(home, rank):
                     continue
                 assignment[expert_id] = (rank, slot)
@@ -257,28 +272,79 @@ class FlowAwareEplb(SwiftBalanceEplb):
             loads[other] += cur_layer_workload[a] - cur_layer_workload[b]
         return dep
 
+    def _normalize_home_counts(
+        self,
+        cur_layer_deployment: np.ndarray,
+        cur_layer_workload: np.ndarray,
+        home_slots: dict[int, list[int]],
+        copy_slots: list[tuple[int, int]],
+    ) -> tuple[np.ndarray, dict[int, list[int]], list[tuple[int, int]]]:
+        """均匀化每 rank 原件数（结构归一）。
+
+        vllm 默认放置（反向环）在物理 id 口径（rank 主序首现）下原件计数
+        9/8×6/7 不均：某 rank 双副本槽而另一 rank 零副本槽，度预算下
+        全量导出装不下（每轮必弃 1 条）。迁移超额 rank 的最冷原件到
+        不足 rank 的副本槽后，每 rank 恰 8 原件 + 1 副本槽，8 导出全量
+        放置恒可行（每 rank 度 = 1 导出 + 1 承接 ≤ 2）。已均匀的输入
+        （SwiftBalancer/heat-ring 产物）为无操作，幂等性不受影响。
+        """
+        target = self.num_original_experts // self.num_ranks
+        dep = cur_layer_deployment.copy()
+        homes = {r: sorted(s) for r, s in home_slots.items()}
+        copies = list(copy_slots)
+        counts = np.bincount(
+            cur_layer_deployment.reshape(-1).astype(np.int64), minlength=self.num_original_experts
+        )
+
+        def need() -> bool:
+            return any(len(v) > target for v in homes.values()) and any(
+                len(v) < target for v in homes.values()
+            )
+
+        while need():
+            donor = max((r for r in homes if len(homes[r]) > target), key=lambda r: len(homes[r]))
+            receiver = min((r for r in homes if len(homes[r]) < target), key=lambda r: len(homes[r]))
+            # 只迁单实例专家：迁移已复制专家会让其边/静态绑定中途翻转（出口
+            # 信用漂移、甚至同 rank 双实例）；同 rank 已有实例的也排除
+            on_receiver = {int(dep[receiver][s]) for s in range(self.num_experts_per_rank)}
+            movable = [
+                s
+                for s in homes[donor]
+                if counts[int(dep[donor][s])] == 1 and int(dep[donor][s]) not in on_receiver
+            ]
+            dest = next((c for c in copies if c[0] == receiver), None)
+            if not movable or dest is None:
+                break  # 无可迁专家/无副本槽可升格，放弃归一（结构退化为 D=2 层兜底）
+            moved_slot = min(
+                movable, key=lambda s: (float(cur_layer_workload[int(dep[donor][s])]), s)
+            )
+            expert_id = int(dep[donor][moved_slot])
+            dep[receiver][dest[1]] = expert_id
+            homes[donor].remove(moved_slot)
+            homes[receiver].append(dest[1])
+            copies.remove(dest)
+            copies.append((donor, moved_slot))  # 让出的槽成为副本槽（内容待分配覆盖）
+        return dep, homes, copies
+
     def _flowaware_layer(
         self, cur_layer_deployment: np.ndarray, cur_layer_workload: np.ndarray
     ) -> tuple[np.ndarray, float]:
-        """单层环语义重放置：冷向冗余分配 + 钉住 swap 深度均衡。
+        """单层环语义重放置：结构归一 + 冷向冗余分配 + 钉住 swap 深度均衡。
 
         Returns: (new_deployment, 新表均匀分担记账下的 最大/平均 rank 负载比)
         """
         home_slots, copy_slots = self._split_home_and_copy_slots(cur_layer_deployment)
-        base_loads, per_inst = self._instance_loads(cur_layer_deployment, cur_layer_workload)
-        counts = np.maximum(
-            np.bincount(
-                cur_layer_deployment.reshape(-1).astype(np.int64), minlength=self.num_original_experts
-            ),
-            1,
+        base_dep, home_slots, copy_slots = self._normalize_home_counts(
+            cur_layer_deployment, cur_layer_workload, home_slots, copy_slots
         )
+        base_loads, per_inst = self._instance_loads(base_dep, cur_layer_workload)
 
-        exports = self._select_exports(home_slots, cur_layer_deployment, per_inst, counts)
+        exports = self._select_exports(home_slots, base_dep, cur_layer_workload)
         assignment = self._assign_coldward(
-            exports, copy_slots, base_loads, cur_layer_deployment, cur_layer_workload
+            exports, copy_slots, base_loads, base_dep, cur_layer_workload
         )
 
-        new_deployment = cur_layer_deployment.copy()
+        new_deployment = base_dep.copy()
         used: set[tuple[int, int]] = set()
         for expert_id, (rank, slot) in assignment.items():
             new_deployment[rank][slot] = expert_id
