@@ -316,8 +316,8 @@ class EplbConfig:
                 raise TypeError(f"{key} must be an integer")
             if value < 0:
                 raise ValueError(f"{key} must greater than 0; got {value} instead")
-        if self.eplb_policy_type not in [0, 1, 2, 3]:
-            raise ValueError("eplb_policy_type must in [0, 1, 2, 3]")
+        if self.eplb_policy_type not in [0, 1, 2, 3, 4]:
+            raise ValueError("eplb_policy_type must in [0, 1, 2, 3, 4]")
         if self.enable_lplb:
             if not (self.dynamic_eplb or self.expert_map_path):
                 raise ValueError("enable_lplb requires redundant placement: set dynamic_eplb or expert_map_path")
