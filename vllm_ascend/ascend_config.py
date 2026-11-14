@@ -290,6 +290,7 @@ class EplbConfig:
     lplb_use_npu_solve: bool = False  # LP 求解走 lplb_npu 内核（逻辑置换适配器）；扩展缺失/层不可映射自动回退 torch
     lplb_use_npu_count_map: bool = False  # count/map 也走内核（虚拟部署视图）；依赖 lplb_use_npu_solve，视图缺失自动回退 torch
     lplb_refine_from: int = 1  # NPU solve 内核精化起点（1=每步精化；5=仅末步，省 ~40% solve；旧扩展无此参数自动按 1）
+    lplb_skew_threshold: float = 0.0  # 自适应触发：rank 负载 max/mean 低于阈值跳过本步 LPLB（0=关闭，总是触发）
     # Model Runner V2 only. Restricts which batch phase contributes to the
     # upstream EPLB expert-load window; any prefill request marks the batch
     # as prefill.
@@ -327,6 +328,10 @@ class EplbConfig:
                 raise ValueError(f"lplb_dikin_iters must be a positive integer; got {self.lplb_dikin_iters}")
             if self.lplb_refine_from < 1 or self.lplb_refine_from > 5:
                 raise ValueError(f"lplb_refine_from must be in [1, 5]; got {self.lplb_refine_from}")
+            if self.lplb_skew_threshold < 0 or not isinstance(self.lplb_skew_threshold, (int, float)):
+                raise ValueError(
+                    f"lplb_skew_threshold must be a non-negative number; got {self.lplb_skew_threshold}"
+                )
         if self.dynamic_eplb:
             assert (
                 os.getenv("DYNAMIC_EPLB", "false").lower() in ("true", "1")

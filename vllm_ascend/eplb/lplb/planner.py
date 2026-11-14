@@ -63,6 +63,10 @@ _SCATTER_MUL = 499
 _SCATTER_ADD = 41
 _KEY_MASK = 0x7FFFFFFF
 
+# 自适应触发：偏斜度决策缓存有效期。批内 26 层共享一次 .item() 同步，
+# 摊薄后 <5µs/层；窗口取一个 forward 步的量级
+_SKEW_TTL_S = 0.05
+
 # 运行状态汇总日志的节流间隔（秒）。非 debug 模式下这是门控拒绝/求解失败
 # 等状态的唯一可见出口（§5-6 监控）
 _STAT_LOG_INTERVAL_S = 60.0
@@ -88,6 +92,22 @@ class LplbPlanner:
         # 文件内容为 "0" 时全层回退 log2phy；1s 缓存，缺文件/读失败视为开（生产默认不设）
         self.gate_file: str = os.environ.get("LPLB_ASCEND_GATE_FILE", "")
         self._gate_cache: tuple[float, bool] = (0.0, True)
+        # 运行期模式文件（验证专用，三臂 ABA 免重启）：LPLB_ASCEND_MODE_FILE=<path>
+        # 内容 "static" = 静态表模式（跳过逐步 solve/AR，用重建时预解的
+        # ratio_static），"live"/缺省 = 逐步求解
+        self.mode_file: str = os.environ.get("LPLB_ASCEND_MODE_FILE", "")
+        self._mode_cache: tuple[float, str] = (0.0, "live")
+        # 自适应触发：静态绑定口径的 rank 负载 max/mean 低于阈值时跳过本步
+        # LPLB（均衡批无收益，省 solve+map）。0=关闭。env 覆盖供验证窗口调参
+        env_skew = os.environ.get("LPLB_ASCEND_SKEW_THRESHOLD", "")
+        if env_skew:
+            try:
+                self.skew_threshold: float = float(env_skew)
+            except ValueError:
+                self.skew_threshold = 0.0
+        else:
+            self.skew_threshold = float(getattr(eplb_config, "lplb_skew_threshold", 0.0))
+        self._skew_cache: tuple[float, bool] = (0.0, True)
         self._last_stat_log = 0.0  # 上次汇总日志的 monotonic 时刻
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
@@ -167,6 +187,7 @@ class LplbPlanner:
             time.sleep(1.0)
             try:
                 self._poll_gate_file()
+                self._poll_mode_file()
                 now = time.monotonic()
                 if now < next_stat:
                     continue
@@ -189,6 +210,21 @@ class LplbPlanner:
         except Exception:
             state = True  # 缺文件/读失败视为开（与初始化默认一致）
         self._gate_cache = (time.monotonic(), state)
+
+    def _poll_mode_file(self) -> None:
+        """读模式文件并刷新内存缓存（仅后台线程调用；与门控文件同容错语义）。"""
+        if not self.mode_file:
+            return
+        try:
+            with open(self.mode_file) as f:
+                mode = f.read().strip()
+        except Exception:
+            mode = "live"  # 缺文件/读失败按逐步求解
+        self._mode_cache = (time.monotonic(), mode if mode in ("live", "static") else "live")
+
+    def _static_active(self) -> bool:
+        """静态表模式是否生效（读内存缓存，高频路径零文件 IO）。"""
+        return bool(self.mode_file) and self._mode_cache[1] == "static"
 
     def _log_stats_once(self) -> None:
         """读计数器并写一行汇总日志。覆盖：门控拒绝原因分布（LPLB 为何不触发）、
@@ -286,6 +322,17 @@ class LplbPlanner:
             )
             global_expert_map = reduced_map
         tables = build_layer_tables(global_expert_map, log2phy)
+        # 静态表预解：周期热度在该放置下的最优分流比例（分钟级事件，CPU 求解
+        # ~10ms/层）。LPLB_ASCEND_MODE_FILE=static 时 redirect 直接复用，跳过
+        # 逐步 solve 与热度 AR（三臂 ABA 的"静态表"臂）。
+        if heat is not None and tables.n_edges > 0:
+            try:
+                ratio_static, avail, _ = self._solve_lp(
+                    tables, heat.detach().cpu().float(), self.dikin_iters
+                )
+                tables.ratio_static = ratio_static if bool(avail.item()) else None
+            except Exception:  # noqa: BLE001 —— 预解失败仅失去静态臂，不影响在线路径
+                tables.ratio_static = None
         if tables.n_edges == 0:
             # 无入域边：该层退化为纯静态绑定
             self.tables.pop(layer_id, None)
@@ -323,6 +370,26 @@ class LplbPlanner:
             "on" if view is not None else "off",
             "on" if map_view is not None else "off",
         )
+
+    def _skew_ok(self, t: LayerTables, w: torch.Tensor) -> bool:
+        """自适应触发判定：静态绑定口径 rank 负载 max/mean ≥ 阈值才值得分流。
+
+        负载 = 固定专家负载（f_mat@w）+ 入域边原件侧负载（静态绑定全走原件）。
+        决策按 _SKEW_TTL_S 缓存：一步内 26 层共享一次 .item() 同步。
+        """
+        now = time.monotonic()
+        if now - self._skew_cache[0] < _SKEW_TTL_S:
+            return self._skew_cache[1]
+        try:
+            w = w.float()
+            loads = t.f_mat @ w
+            loads.index_add_(0, t.w_rows[: t.n_edges].long(), w[t.edge_expert])
+            skew = float((loads.max() / loads.mean().clamp(min=1.0)).item())
+            ok = skew >= self.skew_threshold
+        except Exception:  # noqa: BLE001 —— 门控失败按触发处理（保守）
+            ok = True
+        self._skew_cache = (now, ok)
+        return ok
 
     def _gate_open(self) -> bool:
         """运行期门控：只读内存缓存，返回后台线程最近一次刷新的结果。
@@ -379,7 +446,10 @@ class LplbPlanner:
         if map_view is None:
             hist = torch.bincount(flat, minlength=tables.n_logical).to(torch.int32)
         w_hist = hist
-        if need_all_reduce:
+        # 静态表模式：分流比例来自重建时预解的 ratio_static（周期热度），
+        # map 只需本地计数——跳过热度 AR（静态比例与逐步热度无关）
+        use_static = self._static_active() and tables.ratio_static is not None
+        if need_all_reduce and not use_static:
             w_hist = self._ar_buffer[: hist.numel()].copy_(hist)
             # ep_group 是 vllm GroupCoordinator(Patch)，torch.distributed 只接受
             # 底层已注册的 ProcessGroup（device_group，HCCL）
@@ -387,9 +457,19 @@ class LplbPlanner:
             dist.all_reduce(w_hist, group=pg)
         t1 = self._tick()
 
+        # ①½ 自适应触发：静态绑定口径的 rank 负载 max/mean 低于阈值 = 本批
+        # 已均衡，LPLB 无收益，整层回退静态绑定（决策 TTL 缓存，一步一次
+        # .item() 同步，摊到 26 层 <5µs/层）
+        if self.skew_threshold > 0 and not self._skew_ok(tables, w_hist):
+            self.gate_reject["skew_below"] = self.gate_reject.get("skew_below", 0) + 1
+            return None
+
         # ② solve（§4.2）：LP 输出每条边流向原件的比例
-        # NPU 内核路径（视图可映射时）；契约拒绝等异常落 torch 兜底
-        if view is not None:
+        # 静态表模式直接取预解比例；逐步模式走 NPU 内核（视图可映射时），
+        # 契约拒绝等异常落 torch 兜底
+        if use_static:
+            ratio_edges = tables.ratio_static
+        elif view is not None:
             try:
                 ratio_edges = self._solve_npu(view, w_hist)
             except Exception:
@@ -554,24 +634,22 @@ class LplbPlanner:
         p = probs.view(-1)[view.ratio_idx]
         return torch.where(view.flip, 1.0 - p, p)
 
-    def _solve(self, t: LayerTables, w: torch.Tensor) -> torch.Tensor:
-        """全局单 LP，Dikin 仿射缩放迭代。返回 [E] 原件比例。
+    @staticmethod
+    def _solve_lp(t: LayerTables, w: torch.Tensor, dikin_iters: int) -> tuple[torch.Tensor, torch.Tensor, dict]:
+        """纯 LP 求解（无计数/日志副作用，任意设备可用，无 host 同步）。
 
-        标准形：min cᵀx s.t. Ax=b, x≥0；x=[a(E), b(E), s(R), m, x_M]。
-        全程无 host 同步：Cholesky 失败经 info 进入 avail 判定、落 0.5 兜底
-        （§4.6，规避原实现 posv status 未读的缺陷）。
+        静态表预解（update_layer_tables，CPU/周期热度）与在线求解（_solve，
+        device/逐步热度）共用；标准形与常数同 §4.2。
+        Returns: (边比例 [E]，avail 标量布尔张量，诊断张量 dict)
         """
-        self.solve_count += 1
         e, nv = t.n_edges, t.nv
-
-        # w 归一化到 max=1，零保护：全零负载跳过归一化（§4.6）
         w = w / w.max().clamp(min=1.0)
-        a, b, c = self._build_lp(t, w)
+        a, b, c = LplbPlanner._build_lp(t, w)
 
         x = torch.ones(nv, dtype=torch.float32, device=a.device)
         info = torch.zeros((), dtype=torch.int32, device=a.device)
         d = torch.zeros(nv, dtype=torch.float32, device=a.device)
-        for _ in range(self.dikin_iters):
+        for _ in range(dikin_iters):
             d2 = x * x
             ad2 = a * d2.unsqueeze(0)  # A·D²
             gram = ad2 @ a.T  # [NC, NC] SPD
@@ -594,26 +672,37 @@ class LplbPlanner:
             & (x[nv - 1] < _AVAIL_BIG_M)
             & (residual < _AVAIL_RESIDUAL)
         )
+        diag = {"d_max": d.max(), "residual": residual, "x_M": x[nv - 1], "m": x[nv - 2]}
+        fallback = torch.full((e,), FALLBACK_RATIO, dtype=torch.float32, device=a.device)
+        return torch.where(avail, x[:e].clamp(0.0, 1.0), fallback), avail, diag
+
+    def _solve(self, t: LayerTables, w: torch.Tensor) -> torch.Tensor:
+        """全局单 LP，Dikin 仿射缩放迭代。返回 [E] 原件比例。
+
+        标准形：min cᵀx s.t. Ax=b, x≥0；x=[a(E), b(E), s(R), m, x_M]。
+        全程无 host 同步：Cholesky 失败经 info 进入 avail 判定、落 0.5 兜底
+        （§4.6，规避原实现 posv status 未读的缺陷）。
+        """
+        self.solve_count += 1
+        ratio, avail, diag = self._solve_lp(t, w.float(), self.dikin_iters)
         self.avail_fail_count += (~avail).to(torch.int64)
         if self.debug:
             # 以下 .item() 类读取引入 host 同步，仅验证期开启
             self._last_debug = {
-                "avail": bool(avail),
-                "d_max": float(d.max()),
-                "residual": float(residual),
-                "x_M": float(x[nv - 1]),
-                "m": float(x[nv - 2]),
+                "avail": bool(avail.item()),
+                "d_max": float(diag["d_max"].item()),
+                "residual": float(diag["residual"].item()),
+                "x_M": float(diag["x_M"].item()),
+                "m": float(diag["m"].item()),
             }
             if not self._last_debug["avail"]:
                 logger.warning(
-                    "[lplb] LP avail 失败，本层全部边兜底 0.5：info=%s d_max=%.4f resid=%.4f x_M=%.2e",
-                    int(info),
+                    "[lplb] LP avail 失败，本层全部边兜底 0.5：d_max=%.4f resid=%.4f x_M=%.2e",
                     self._last_debug["d_max"],
                     self._last_debug["residual"],
                     self._last_debug["x_M"],
                 )
-        fallback = torch.full((e,), FALLBACK_RATIO, dtype=torch.float32, device=a.device)
-        return torch.where(avail, x[:e].clamp(0.0, 1.0), fallback)
+        return ratio
 
     def _map(
         self,

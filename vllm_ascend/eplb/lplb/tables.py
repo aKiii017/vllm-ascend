@@ -58,6 +58,9 @@ class LayerTables:
     b_static: torch.Tensor  # [NC] float32，边行部分恒 1，rank 行高频填 -f_r
     c_vec: torch.Tensor  # [NV] float32，c[m]=1, c[x_M]=BIG_M_COST
     in_scope: torch.Tensor  # [n_logical] bool，入域掩码
+    # 静态表模式（LPLB_MODE_FILE=static）：重建放置时用周期热度预解的边比例
+    # [E] float32；redirect 跳过逐步 solve/AR，只做 count+map。None=未预解
+    ratio_static: torch.Tensor | None = None
 
     @property
     def nc(self) -> int:
