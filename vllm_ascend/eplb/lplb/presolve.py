@@ -32,6 +32,39 @@ from vllm_ascend.eplb.lplb.tables import build_layer_tables, reduce_to_mappable
 logger = logging.getLogger(__name__)
 
 
+def scatter_slot_heat(cmap: "torch.Tensor", vals) -> "list[float] | None":
+    """worker 侧逐层热度散射：路由槽热度 → 逐逻辑专家热度。
+
+    布局契约（2026-11-16 窗口 v5 实测纠错，曾致预解全量失败）：
+    - cmap = new_expert_map [G, n_logical]，**值 = 局部槽位号**（0..S-1，
+      未放置 -1），是"专家主序"视图（local2global 产物）；
+    - vals = load[layer_id] [G, S_route]，rank g 路由槽 s 的热度计数
+      （路由槽数可小于放置槽数：冗余槽无计数器，贡献 0）。
+
+    口径：专家热度 = 全部实例槽位热度加总（与离线 load_npz /
+    SwiftBalancer get_original_workload 同口径）。异常返回 None。
+    """
+    try:
+        import numpy as np
+
+        c = np.asarray(cmap)
+        v = np.asarray(vals)
+        if v.ndim != 2 or v.shape[0] != c.shape[0]:
+            return None
+        g_len, e_len, s_route = c.shape[0], c.shape[1], v.shape[1]
+        heat = np.zeros(e_len, dtype=v.dtype)
+        for g in range(g_len):
+            row = c[g]
+            for e in range(e_len):
+                s = int(row[e])
+                if 0 <= s < s_route:
+                    heat[e] += v[g, s]
+        return heat.tolist()
+    except Exception as e:  # noqa: BLE001 —— 辅助计算全兜底
+        logger.warning("[lplb/presolve] 槽位热度散射失败: %s", e)
+        return None
+
+
 def presolve_layer(
     global_expert_map: torch.Tensor,
     log2phy: torch.Tensor,
@@ -55,6 +88,14 @@ def presolve_layer(
         global_expert_map = global_expert_map.to(torch.int64).cpu()
         log2phy = log2phy.to(torch.int32).cpu()
         heat_t = heat.detach().to(torch.float32).cpu()
+        # 布局契约守卫：热度长度必须等于逻辑专家数（2026-11-16 曾因上游
+        # 散射布局错误收到长度 9 的热度，在 LP 构建阶段才炸出 out-of-bounds）
+        if heat_t.numel() != global_expert_map.shape[1]:
+            logger.warning(
+                "[lplb/presolve] 热度长度 %d != 逻辑专家数 %d，回退主进程全量路径",
+                heat_t.numel(), global_expert_map.shape[1],
+            )
+            return None
 
         reduced_map, n_dropped, n_total = reduce_to_mappable(
             global_expert_map, log2phy, heat_t

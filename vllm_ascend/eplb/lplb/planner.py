@@ -366,7 +366,8 @@ class LplbPlanner:
                         tables, heat.detach().cpu().float(), self.dikin_iters
                     )
                     tables.ratio_static = ratio_static if bool(avail.item()) else None
-                except Exception:  # noqa: BLE001 —— 预解失败仅失去静态臂，不影响在线路径
+                except Exception as e:  # noqa: BLE001 —— 预解失败仅失去静态臂，不影响在线路径
+                    logger.warning("[lplb] 主进程静态预解失败（ratio_static=None）: %s", e)
                     tables.ratio_static = None
         if tables.n_edges == 0:
             # 无入域边：该层退化为纯静态绑定

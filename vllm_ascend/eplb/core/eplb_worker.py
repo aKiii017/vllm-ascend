@@ -349,25 +349,16 @@ class EplbWorker:
 
             layer_ids.append(layer_id)
 
-            # LPLB 抽取权重：负载计数口径与放置槽位数可能不一致（moe_load 按
-            # 每 rank 路由专家计，不含冗余槽位）——尺寸不匹配或任何异常都退
-            # 化为 None（均匀权重）。此数据是辅助性的，绝不允许它崩掉 EPLB
-            # worker（worker 崩在权重更新流程中会把引擎挂死，18:15 实录）。
+            # LPLB 抽取权重：路由槽热度散射到逻辑专家。布局契约见
+            # scatter_slot_heat（2026-11-16 修正：new_expert_map 是专家主序
+            # [G, n_logical]、值=槽位号，旧代码误按槽主序散射，产出长度 9 的
+            # 乱语义热度，预解随之全量失败）。辅助数据，异常退化 None。
             heat_layer: list[float] | None = None
             if load is not None:
                 try:
-                    vals = np.asarray(load[layer_id])
-                    cmap = new_expert_map.numpy()
-                    # SwiftBalancer 契约：workload [G, 路由槽数]，放置 [G, 槽总数]
-                    # （含冗余槽）；列号同源（局部槽位序）。尺寸一致全量散射，
-                    # workload 窄一格时散射前若干槽（冗余槽无计数器=贡献 0）。
-                    if vals.ndim == 2 and vals.shape[0] == cmap.shape[0] and vals.shape[1] <= cmap.shape[1]:
-                        idx = cmap[:, : vals.shape[1]].reshape(-1)
-                        v = vals.reshape(-1)
-                        n_logical = int(cmap.max()) + 1
-                        heat = np.zeros(n_logical, dtype=v.dtype)
-                        np.add.at(heat, idx, v)
-                        heat_layer = heat.tolist()
+                    from vllm_ascend.eplb.lplb.presolve import scatter_slot_heat
+
+                    heat_layer = scatter_slot_heat(new_expert_map, load[layer_id])
                 except Exception:
                     heat_layer = None
             heats.append(heat_layer)

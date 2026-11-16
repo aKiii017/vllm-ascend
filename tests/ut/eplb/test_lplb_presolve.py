@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from vllm_ascend.eplb.lplb.planner import LplbPlanner
-from vllm_ascend.eplb.lplb.presolve import presolve_layer
+from vllm_ascend.eplb.lplb.presolve import presolve_layer, scatter_slot_heat
 from vllm_ascend.eplb.lplb.tables import LayerTables
 
 R, N_LOGICAL, SLOTS = 8, 64, 9
@@ -150,6 +150,32 @@ def test_presolve_fallback_on_garbage():
     assert presolve_layer(gmap[:, :17], l2p, _heat(), DIKIN_ITERS) is None  # map/log2phy 错位
 
 
+def test_scatter_slot_heat_layout_contract():
+    """worker 布局契约：cmap 专家主序 [G,E] 值=槽位；vals [G,S_route]。
+
+    2026-11-16 窗口 v5 纠错回归：旧散射把槽位号当专家 id，产出长度 9 的
+    热度（cmap.max()+1），预解在 LP 构建才炸 out-of-bounds。
+    """
+    import numpy as np
+
+    gmap = _default_global_map()
+    G, E, S = 8, 64, 9
+    S_ROUTE = 8  # 路由槽 8（冗余槽无计数器）
+    vals = np.arange(G * S_ROUTE, dtype=np.float64).reshape(G, S_ROUTE)  # rank g 槽 s 热度 = g*8+s
+    heat = scatter_slot_heat(gmap, vals)
+    assert heat is not None and len(heat) == E, "热度长度必须等于逻辑专家数 64"
+    # 手工对照：专家 e 的热度 = Σ_g vals[g, cmap[g,e]]（cmap[g,e]∈[0,S_ROUTE) 时）
+    expect = np.zeros(E)
+    for g in range(G):
+        for e in range(E):
+            s = int(gmap[g, e].item())
+            if 0 <= s < S_ROUTE:
+                expect[e] += vals[g, s]
+    assert np.allclose(heat, expect)
+    # 畸形输入兜底
+    assert scatter_slot_heat(gmap, np.zeros((3, 8))) is None  # rank 数不匹配
+
+
 def test_planner_guard_rejects_mismatched_presolve():
     """尺寸错位的 presolved 被守卫拒绝，回退全量路径。"""
     gmap, l2p, heat = _default_global_map(), _log2phy_from(_default_global_map()), _heat()
@@ -169,6 +195,29 @@ def test_planner_guard_rejects_mismatched_presolve():
         presolved={"tables": pre["tables"], "n_dropped": 0, "n_total": 0},
     )
     assert 0 in planner2.tables
+
+
+def test_worker_layout_end_to_end():
+    """端到端：worker 真实布局（槽→专家放置 × 槽热度）→ scatter → presolve。
+
+    复现窗口 v5 场景：修复前旧散射产出长度 9 热度，presolve 在 LP 构建
+    阶段炸 out-of-bounds（size 9 / index 10-49）；修复后整链产出合法
+    ratio_static。放置用默认反向环（等价 local2global 输出的专家主序视图）。
+    """
+    import numpy as np
+
+    gmap = _default_global_map()
+    # 模拟 moe_load：rank g 路由槽 s 热度（正数，热点在 rank0 前几槽）
+    g = torch.Generator().manual_seed(11)
+    vals = (torch.rand(8, 8, generator=g) * 1000 + 1).numpy()
+    heat_l = scatter_slot_heat(gmap, vals)
+    assert heat_l is not None and len(heat_l) == 64
+    pre = presolve_layer(
+        gmap, _log2phy_from(gmap), torch.tensor(heat_l, dtype=torch.float32), DIKIN_ITERS
+    )
+    assert pre is not None, "修复后端到端预解必须成功"
+    t = pre["tables"]
+    assert t.ratio_static is None or t.ratio_static.shape[0] == t.n_edges
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3])
