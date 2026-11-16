@@ -302,6 +302,7 @@ class LplbPlanner:
         global_expert_map: torch.Tensor,
         log2phy: torch.Tensor | None = None,
         heat: torch.Tensor | None = None,
+        presolved: dict | None = None,
     ) -> None:
         """放置刷新时重建单层边缘表（host 侧构建后下发，分钟级事件）。
 
@@ -309,30 +310,56 @@ class LplbPlanner:
         heat：EPLB 重放置时的逐逻辑专家热度（全 rank 一致），作为合法边
         子集抽取的权重——放置不可定向时按它贪心丢冷边（死副本语义），
         保证任意 EPLB 放置下内核视图可用，无需引导放置表。
+        presolved：worker 子进程预解成品（presolve_layer 产物，含 CPU
+        LayerTables 与丢边计数）。有效时跳过本进程的 reduce/build/静态
+        预解（CPU LP ~10ms/层，2026-11-16 定位的主进程表重建停顿主因）；
+        None/无效则回退原有全量路径。
         """
-        reduced_map, n_dropped, n_total = (
-            reduce_to_mappable(global_expert_map, log2phy, heat) if log2phy is not None
-            else (global_expert_map, 0, 0)
-        )
-        if n_dropped:
-            logger.info(
-                "[lplb] layer=%s 放置不可定向 → 边子集抽取：丢 %d/%d 条边"
-                "（死副本，流量走静态绑定）",
-                layer_id, n_dropped, n_total,
+        tables: "LayerTables" | None = None
+        if (
+            isinstance(presolved, dict)
+            and isinstance(presolved.get("tables"), LayerTables)
+        ):
+            pt = presolved["tables"]
+            # 结构一致性守卫：预解所用放置与本次下发不一致（IPC 错位等）
+            # 则弃用，回退全量路径
+            if (
+                pt.ep_size == global_expert_map.shape[0]
+                and pt.n_logical == global_expert_map.shape[1]
+            ):
+                tables = pt
+                n_dropped = int(presolved.get("n_dropped", 0))
+                n_total = int(presolved.get("n_total", 0))
+                if n_dropped:
+                    logger.info(
+                        "[lplb] layer=%s 放置不可定向 → 边子集抽取：丢 %d/%d 条边"
+                        "（死副本，流量走静态绑定；worker 预解）",
+                        layer_id, n_dropped, n_total,
+                    )
+        if tables is None:
+            reduced_map, n_dropped, n_total = (
+                reduce_to_mappable(global_expert_map, log2phy, heat) if log2phy is not None
+                else (global_expert_map, 0, 0)
             )
-            global_expert_map = reduced_map
-        tables = build_layer_tables(global_expert_map, log2phy)
-        # 静态表预解：周期热度在该放置下的最优分流比例（分钟级事件，CPU 求解
-        # ~10ms/层）。LPLB_ASCEND_MODE_FILE=static 时 redirect 直接复用，跳过
-        # 逐步 solve 与热度 AR（三臂 ABA 的"静态表"臂）。
-        if heat is not None and tables.n_edges > 0:
-            try:
-                ratio_static, avail, _ = self._solve_lp(
-                    tables, heat.detach().cpu().float(), self.dikin_iters
+            if n_dropped:
+                logger.info(
+                    "[lplb] layer=%s 放置不可定向 → 边子集抽取：丢 %d/%d 条边"
+                    "（死副本，流量走静态绑定）",
+                    layer_id, n_dropped, n_total,
                 )
-                tables.ratio_static = ratio_static if bool(avail.item()) else None
-            except Exception:  # noqa: BLE001 —— 预解失败仅失去静态臂，不影响在线路径
-                tables.ratio_static = None
+                global_expert_map = reduced_map
+            tables = build_layer_tables(global_expert_map, log2phy)
+            # 静态表预解：周期热度在该放置下的最优分流比例（分钟级事件，CPU 求解
+            # ~10ms/层）。LPLB_ASCEND_MODE_FILE=static 时 redirect 直接复用，跳过
+            # 逐步 solve 与热度 AR（三臂 ABA 的"静态表"臂）。
+            if heat is not None and tables.n_edges > 0:
+                try:
+                    ratio_static, avail, _ = self._solve_lp(
+                        tables, heat.detach().cpu().float(), self.dikin_iters
+                    )
+                    tables.ratio_static = ratio_static if bool(avail.item()) else None
+                except Exception:  # noqa: BLE001 —— 预解失败仅失去静态臂，不影响在线路径
+                    tables.ratio_static = None
         if tables.n_edges == 0:
             # 无入域边：该层退化为纯静态绑定
             self.tables.pop(layer_id, None)

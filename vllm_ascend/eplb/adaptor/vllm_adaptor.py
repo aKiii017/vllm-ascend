@@ -161,16 +161,22 @@ class VllmEplbAdaptor:
         layer_id: int,
         global_expert_map: torch.Tensor,
         heat: torch.Tensor | None = None,
+        presolved: dict | None = None,
     ) -> None:
         """放置更新时同步重建 LPLB 边缘表（与 log2phy 同一事件、同一时机）。
 
         须在 do_update_log2phy_map 之后调用，以取到更新后的 log2phy。
         heat：逐逻辑专家聚合热度（全 rank 一致），供边子集抽取加权。
+        presolved：worker 子进程预解成品（含 CPU LayerTables）；None=主进程全量路径。
         """
         if self.lplb_planner is not None:
             layer = self.moe_layers[layer_id]
             self.lplb_planner.update_layer_tables(
-                layer_id, global_expert_map, layer.get_log2phy_map(), heat
+                layer_id,
+                global_expert_map,
+                layer.get_log2phy_map(),
+                heat,
+                presolved,
             )
 
     def init_buffer_tensor(self, num_buffer_tensor):

@@ -34,6 +34,7 @@ class EplbWorker:
         policy_type,
         enable_d2d: bool = True,
         tp_size: int | None = None,
+        lplb_dikin_iters: int = 0,
     ):
         self.policy_type = policy_type
         self.policy = PolicyFactory.generate_policy(policy_type)
@@ -43,6 +44,10 @@ class EplbWorker:
         self.tp_size = tp_size
         self.rank_id = get_ep_group().rank_in_group
         self.multi_stage = policy_type == 3
+        # LPLB 静态表预解挪到本 worker 子进程（主进程表重建 host 停顿 ~20ms/层的
+        # 主因是 CPU LP 预解 ~10ms/层，2026-11-16 profiler 定位）。
+        # 0 = 关闭（enable_lplb 部署不受影响）；>0 = 启用，值为 Dikin 迭代数。
+        self.lplb_dikin_iters = lplb_dikin_iters
         # 热度落盘探针（LPLB 分流分析用）：设 VLLM_ASCEND_LPLB_HEAT_DUMP=<dir> 后，
         # rank0 每个再平衡周期把 [L,G,S] 热度 + 新旧放置存成 npz
         self.heat_dump_dir = os.environ.get("VLLM_ASCEND_LPLB_HEAT_DUMP", "")
@@ -317,6 +322,9 @@ class EplbWorker:
         # LPLB 边子集抽取权重：逐层逐逻辑专家热度（与 EPLB 决策同源的聚合
         # 统计，全 rank 一致 → 抽取决策一致，视图跨 rank 相同）
         heats: list[list[float] | None] = []
+        # LPLB 静态表预解成品（LayerTables CPU 张量 + 丢边计数），随 IPC
+        # 回传主进程；None = 未启用/失败（主进程回退全量路径）
+        presolved: list[dict | None] = []
         if load_info is not None:
             load = load_info.sum(0) if self.multi_stage else load_info
             load = load.cpu().numpy() if torch.is_tensor(load) else np.array(load)
@@ -364,7 +372,27 @@ class EplbWorker:
                     heat_layer = None
             heats.append(heat_layer)
 
-        return list(zip(send_all, recv_all, maps, log2phy_all, layer_ids, global_maps, heats))
+            # LPLB 静态表预解（本子进程完成 CPU 部分，成品随 IPC 回传；
+            # 主进程表重建停顿从 ~20ms/层压到 H2D 下发 ~2-3ms）。
+            # 与 heats 同输入同源；全兜底，失败传 None 走主进程全量路径。
+            presolved_layer = None
+            if self.lplb_dikin_iters > 0 and heat_layer is not None:
+                try:
+                    from vllm_ascend.eplb.lplb.presolve import presolve_layer
+
+                    presolved_layer = presolve_layer(
+                        new_expert_map,
+                        log2phy_map,
+                        torch.tensor(heat_layer, dtype=torch.float32),
+                        self.lplb_dikin_iters,
+                    )
+                except Exception:
+                    presolved_layer = None
+            presolved.append(presolved_layer)
+
+        return list(
+            zip(send_all, recv_all, maps, log2phy_all, layer_ids, global_maps, heats, presolved)
+        )
 
     @staticmethod
     def _compute_imbalance(deployment_all_layer, hotness_all_layer: np.ndarray, return_list: bool = False):
@@ -408,12 +436,14 @@ class EplbProcess:
         policy_type: int = 0,
         enable_d2d: bool = True,
         tp_size: int | None = None,
+        lplb_dikin_iters: int = 0,
     ):
         """
         Args:
             shared_dict: Cross-process shared dict returned by Manager().dict()
             policy_type: Integer passed to PolicyFactory.generate_policy
             enable_d2d: Whether to enable D2D loading
+            lplb_dikin_iters: LPLB 静态表预解的 Dikin 迭代数；0=关闭预解
         """
         self.shared_dict = shared_dict
         self.policy_type = policy_type
@@ -427,6 +457,7 @@ class EplbProcess:
             self.policy_type,
             self.enable_d2d,
             tp_size=tp_size,
+            lplb_dikin_iters=lplb_dikin_iters,
         )
 
     def worker_process(self, planner_q, block_update_q):

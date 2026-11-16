@@ -103,15 +103,26 @@ class EplbUpdator:
     def wakeup_eplb_worker(self):
         self.eplb_process.planner_q.put(1)
 
+    @staticmethod
+    def _unpack_update_info(update_info):
+        """兼容解包：pack_update_info 自 lplb 预解合入起为 8 元组；
+        旧 7 元组（预解未启用/旧 worker）第 8 位补 None。"""
+        if len(update_info) == 8:
+            return update_info
+        return (*update_info, None)
+
     def _start_weight_update(self, update_info):
-        (expert_send_info, expert_recv_info, updated_expert_map, log2phy_map, layer_id, global_expert_map, lplb_heat) = update_info
+        (expert_send_info, expert_recv_info, updated_expert_map, log2phy_map, layer_id,
+         global_expert_map, lplb_heat, lplb_presolved) = self._unpack_update_info(update_info)
         log2phy_map_this_rank = torch.from_numpy(numpy.array(log2phy_map))
         self.eplb_loader.set_log2phy_map(log2phy_map_this_rank)
         updated_expert_map_this_rank = torch.from_numpy(numpy.array(updated_expert_map))
         lplb_heat_t = (
             torch.tensor(lplb_heat, dtype=torch.float32) if lplb_heat is not None else None
         )
-        self.eplb_loader.set_lplb_global_map(torch.from_numpy(numpy.array(global_expert_map)), lplb_heat_t)
+        self.eplb_loader.set_lplb_global_map(
+            torch.from_numpy(numpy.array(global_expert_map)), lplb_heat_t, lplb_presolved
+        )
         self.eplb_loader.generate_expert_d2d_transfer_task(
             expert_send_info,
             expert_recv_info,

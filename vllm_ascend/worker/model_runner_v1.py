@@ -579,6 +579,11 @@ class NPUModelRunner(GPUModelRunner):
                 policy_type=self.policy_type,
                 enable_d2d=True,
                 tp_size=self.parallel_config.tensor_parallel_size,
+                # LPLB 启用时把静态表预解挪进 worker 子进程（主进程表重建
+                # host 停顿 ~20ms/层的主因是 CPU LP 预解，2026-11-16 定位）
+                lplb_dikin_iters=(
+                    eplb_config.lplb_dikin_iters if eplb_config.enable_lplb else 0
+                ),
             )
             self.process = self.eplb_process._launch_process()
             self.eplb_updator = EplbUpdator(eplb_config, self.eplb_loader, self.eplb_process, self.process)
