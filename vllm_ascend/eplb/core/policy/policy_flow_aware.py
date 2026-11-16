@@ -34,6 +34,34 @@ from .policy_swift_balancer import SwiftBalanceEplb
 _EXPORTS_PER_RANK = 1
 
 
+def _edges_mappable(cur_layer_deployment: np.ndarray) -> bool:
+    """单层放置的边集可映射性（build_npu_view 前置的轻量判定）。
+
+    无向关联度 ≤2（每无序端点对至多 2 条平行边且每 rank 关联边数 ≤2）
+    时边集为路径/环并集，内核视图恒可构建；否则 D 模板无解
+    （2026-11-16 S2 排查：在线默认放置 L11 的 8 条 (r0,r7) 平行边
+    使 build_npu_view=None，层退化为不可映射）。
+    """
+    num_ranks, num_slots = cur_layer_deployment.shape
+    home: dict[int, int] = {}
+    extra: dict[int, list[int]] = {}
+    for rank in range(num_ranks):
+        for slot in range(num_slots):
+            e = int(cur_layer_deployment[rank][slot])
+            if e in home:
+                extra.setdefault(e, []).append(rank)
+            else:
+                home[e] = rank
+    degree = np.zeros(num_ranks, dtype=np.int64)
+    for e, ranks in extra.items():
+        if len(ranks) != 1:
+            continue  # ≥3 实例出域专家不构成边
+        a, b = home[e], ranks[0]
+        degree[a] += 1
+        degree[b] += 1
+    return bool(degree.max() <= 2)
+
+
 class FlowAwareEplb(SwiftBalanceEplb):
     """通道感知冗余放置：per-rank top-1 导出 + 冷向落点，保持边集匹配结构。"""
 
@@ -389,7 +417,13 @@ class FlowAwareEplb(SwiftBalanceEplb):
             if layer_initial_imbalance[layer] < self.imbalance_threshold:
                 continue
             new_layer, after_imbalance = self._flowaware_layer(placement[layer], layer_workloads[layer])
-            if after_imbalance < layer_initial_imbalance[layer]:
+            # 采用判据 = 均衡改善 或 结构修复优先：初始放置边集不可映射
+            # （平行边超限，均匀分担记账下它反而常"显得"均衡——死副本白分
+            # 走一半热度，而真实路由全走原件，2026-11-16 S2 排查 L11 实录）
+            # 时无条件采用修复版，通道可映射性不被均衡微降否决。
+            if after_imbalance < layer_initial_imbalance[layer] or (
+                not _edges_mappable(placement[layer]) and _edges_mappable(new_layer)
+            ):
                 new_deployment[layer] = new_layer
 
         self.constraint_expert_local_exchange(placement, new_deployment)
