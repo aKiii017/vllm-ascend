@@ -60,6 +60,8 @@ _AVAIL_BIG_M = 1e-4  # 可行性判定：人工变量 x_M 上界
 _AVAIL_RESIDUAL = 0.05  # 可行性判定：|Ax-b|_max 阈值
 # map 打散常数（§4.3，对齐原 kernel 的线性同余形式）
 _SCATTER_MUL = 499
+# 表重建 host 开销打点：每 MoE 层数（DeepSeek-V2-Lite 26 层）聚合输出一条
+_REBUILD_LOG_EVERY = 26
 _SCATTER_ADD = 41
 _KEY_MASK = 0x7FFFFFFF
 
@@ -88,6 +90,11 @@ class LplbPlanner:
         self._time_sum = {"count": 0.0, "solve": 0.0, "map": 0.0, "total": 0.0}
         self._time_n = 0
         self.gate_reject: dict[str, int] = {}  # 门控拒绝原因 → 次数
+        # 表重建 host 开销打点（预解挪 worker 子进程 d19f299bb 的窗口验证读数）
+        self._rebuild_host_n = 0
+        self._rebuild_host_ms = 0.0
+        self._rebuild_host_max = 0.0
+        self._rebuild_hit = 0
         # 运行期门控文件（验证专用，免重启 A/B）：LPLB_ASCEND_GATE_FILE=<path> 后，
         # 文件内容为 "0" 时全层回退 log2phy；1s 缓存，缺文件/读失败视为开（生产默认不设）
         self.gate_file: str = os.environ.get("LPLB_ASCEND_GATE_FILE", "")
@@ -315,6 +322,7 @@ class LplbPlanner:
         预解（CPU LP ~10ms/层，2026-11-16 定位的主进程表重建停顿主因）；
         None/无效则回退原有全量路径。
         """
+        _t_rebuild_start = time.perf_counter()
         tables: "LayerTables" | None = None
         if (
             isinstance(presolved, dict)
@@ -370,6 +378,26 @@ class LplbPlanner:
                 layer_id, tables.n_out_of_scope,
             )
             return
+        # 表重建 host 开销打点（每 MoE 层数一次聚合）：预解注入命中数与
+        # 主进程停顿——2026-11-16 窗口验证预解挪 worker 子进程（d19f299bb）
+        # 的主读数，注入路径预期 <1ms/层（全量路径 ~20ms/层）
+        self._rebuild_host_n += 1
+        _layer_ms = (time.perf_counter() - _t_rebuild_start) * 1000.0
+        self._rebuild_host_ms += _layer_ms
+        self._rebuild_host_max = max(self._rebuild_host_max, _layer_ms)
+        self._rebuild_hit += 1 if presolved is not None and tables is presolved.get("tables") else 0
+        if self._rebuild_host_n >= _REBUILD_LOG_EVERY:
+            logger.info(
+                "[lplb] rebuild host cost: %d layers, presolve_hit=%d, "
+                "avg %.2fms/layer (max %.2fms)",
+                self._rebuild_host_n, self._rebuild_hit,
+                self._rebuild_host_ms / self._rebuild_host_n,
+                self._rebuild_host_max,
+            )
+            self._rebuild_host_n = 0
+            self._rebuild_hit = 0
+            self._rebuild_host_ms = 0.0
+            self._rebuild_host_max = 0.0
         view = build_npu_view(tables) if self.use_npu_solve else None
         map_view = (
             build_map_view(tables, view)
