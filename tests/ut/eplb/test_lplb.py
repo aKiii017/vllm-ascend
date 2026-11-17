@@ -411,5 +411,102 @@ class TestStaticModeAndAdaptiveTrigger(unittest.TestCase):
         self.assertIsNotNone(self.planner.redirect(0, concentrated, False, None))
 
 
+class TestSkewGateBeforeCount(unittest.TestCase):
+    """自适应触发跨步判定（1117 ①：gate 在 count 之前）。
+
+    上次判定"均衡"的层在复核间隔内连 count 都不跑（快速路径）；
+    复核步重跑 count 判定；表重建清缓存；漂移恢复（均衡→偏斜→再触发）。
+    """
+
+    def setUp(self):
+        global_map, log2phy = _small_case()
+        self.planner = LplbPlanner(
+            SimpleNamespace(
+                lplb_min_tokens=0,
+                lplb_dikin_iters=5,
+                lplb_debug=False,
+                lplb_use_npu_solve=False,
+                lplb_use_npu_count_map=False,
+                lplb_refine_from=1,
+                lplb_skew_threshold=1.5,
+                lplb_skew_recheck_steps=3,
+            )
+        )
+        layer = SimpleNamespace(
+            global_expert_map=global_map,
+            log2phy=log2phy.clone(),
+            get_log2phy_map=lambda: log2phy.clone(),
+        )
+        self.planner.build_all_layers([layer])
+        self.planner.update_layer_tables(0, global_map, log2phy.clone(), heat=torch.ones(8))
+        self.global_map, self.log2phy = global_map, log2phy
+
+    @staticmethod
+    def _uniform():
+        return torch.randint(0, 8, (64, 2), dtype=torch.int64)
+
+    @staticmethod
+    def _concentrated():
+        return torch.zeros(64, 2, dtype=torch.int64)
+
+    def _fresh_judgement(self):
+        """重置 TTL 缓存，确保本步做新鲜判定（一步内多调用共享决策）。"""
+        self.planner._skew_cache = (0.0, True)
+
+    def test_cached_skip_runs_no_count(self):
+        # 第 1 次：新鲜判定均衡（跑了 1 次 count），此后复核间隔内快速跳过
+        self._fresh_judgement()
+        self.assertIsNone(self.planner.redirect(0, self._uniform(), False, None))
+        self.assertEqual(self.planner.count_calls, 1)
+        self.assertEqual(self.planner.gate_reject.get("skew_below"), 1)
+        for i in range(2):  # recheck=3：两次缓存跳过
+            self._fresh_judgement()
+            self.assertIsNone(self.planner.redirect(0, self._uniform(), False, None))
+            self.assertEqual(self.planner.count_calls, 1)  # count 未再执行
+            self.assertEqual(self.planner.gate_reject.get("skew_below_cached"), i + 1)
+
+    def test_recheck_reruns_count(self):
+        # 循环 = 新鲜判定 + 3 次缓存跳过（recheck=3），第 5 次调用重跑 count
+        for i in range(4):
+            self._fresh_judgement()
+            self.planner.redirect(0, self._uniform(), False, None)
+            self.assertEqual(self.planner.count_calls, 1)
+        self.assertEqual(self.planner.gate_reject.get("skew_below_cached"), 3)
+        self._fresh_judgement()
+        self.assertIsNone(self.planner.redirect(0, self._uniform(), False, None))
+        self.assertEqual(self.planner.count_calls, 2)
+
+    def test_table_rebuild_invalidates_cache(self):
+        self._fresh_judgement()
+        self.planner.redirect(0, self._uniform(), False, None)
+        self.assertEqual(self.planner.count_calls, 1)
+        # 表重建（放置变化）→ 缓存失效 → 下次调用重跑 count
+        self.planner.update_layer_tables(0, self.global_map, self.log2phy.clone(), heat=torch.ones(8))
+        self._fresh_judgement()
+        self.planner.redirect(0, self._uniform(), False, None)
+        self.assertEqual(self.planner.count_calls, 2)
+
+    def test_drift_recovery(self):
+        # 均衡 → 拒绝并缓存；漂移到集中负载但仍在跳过窗口内 → 跳过（发现延迟
+        # ≤recheck 步）；复核步重判 → 通过并正常分流
+        self._fresh_judgement()
+        self.assertIsNone(self.planner.redirect(0, self._uniform(), False, None))
+        self._fresh_judgement()
+        self.assertIsNone(self.planner.redirect(0, self._concentrated(), False, None))
+        self.assertEqual(self.planner.gate_reject.get("skew_below_cached"), 1)
+        self._fresh_judgement()
+        self.assertIsNone(self.planner.redirect(0, self._uniform(), False, None))  # age=2
+        self._fresh_judgement()
+        self.assertIsNone(self.planner.redirect(0, self._uniform(), False, None))  # age=3
+        self._fresh_judgement()
+        out = self.planner.redirect(0, self._concentrated(), False, None)  # 复核
+        self.assertIsNotNone(out)
+        self.assertEqual(self.planner.count_calls, 2)  # 首判 + 复核
+        # 触发态（cached ok）每步都跑 count（solve 需要新鲜热度）
+        self._fresh_judgement()
+        self.assertIsNotNone(self.planner.redirect(0, self._concentrated(), False, None))
+        self.assertEqual(self.planner.count_calls, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

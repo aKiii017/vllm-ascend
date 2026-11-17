@@ -115,6 +115,19 @@ class LplbPlanner:
         else:
             self.skew_threshold = float(getattr(eplb_config, "lplb_skew_threshold", 0.0))
         self._skew_cache: tuple[float, bool] = (0.0, True)
+        # 自适应触发跨步判定（gate 在 count 之前）：每层缓存上次判定；
+        # 上次判定"均衡"且未到复核间隔 → 连 count 都不跑直接回退静态绑定，
+        # 稳态地板 = 每层每 N 步 1 次 count+判定（env 覆盖供验证窗口调参）
+        env_recheck = os.environ.get("LPLB_ASCEND_SKEW_RECHECK", "")
+        try:
+            self.skew_recheck_steps: int = (
+                int(env_recheck) if env_recheck
+                else int(getattr(eplb_config, "lplb_skew_recheck_steps", 8))
+            )
+        except (TypeError, ValueError):
+            self.skew_recheck_steps = 8
+        self._gate_layer_cache: dict[int, tuple[bool, int]] = {}  # layer -> (上次判定, 距判定步数)
+        self.count_calls: int = 0  # count 实际执行次数（缓存跳过不计；metrics 暴露）
         self._last_stat_log = 0.0  # 上次汇总日志的 monotonic 时刻
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
@@ -264,6 +277,7 @@ class LplbPlanner:
             "avail_fail_count": int(self.avail_fail_count.item()) if self.avail_fail_count is not None else 0,
             "out_of_scope_experts": self.out_of_scope_experts,
             "gate_reject": dict(self.gate_reject),
+            "count_calls": self.count_calls,
             "avg_count_ms": self._time_sum["count"] / n,
             "avg_solve_ms": self._time_sum["solve"] / n,
             "avg_map_ms": self._time_sum["map"] / n,
@@ -412,6 +426,8 @@ class LplbPlanner:
             if map_view is not None:
                 map_view = map_view.to_device(self.device)
         self.tables[layer_id] = tables
+        # 放置已变 → 静态绑定口径负载随之变化，该层自适应触发判定失效
+        self._gate_layer_cache.pop(layer_id, None)
         if view is not None:
             self.npu_views[layer_id] = view
         else:
@@ -486,6 +502,21 @@ class LplbPlanner:
         t0 = self._tick()
         view = self.npu_views.get(layer_id)
         map_view = self.npu_map_views.get(layer_id) if self.use_npu_count_map else None
+        # 静态表模式：分流比例来自重建时预解的 ratio_static（周期热度），
+        # map 只需本地计数——跳过热度 AR（静态比例与逐步热度无关）
+        use_static = self._static_active() and tables.ratio_static is not None
+        # ①− 自适应触发跨步判定（gate 在 count 之前）：上次判定"均衡"且未到
+        # 复核间隔的层，连 count 都不跑，整层直接回退静态绑定——稳态下
+        # count/AR/launch 节奏税每层每 N 步只付 1 次（1117 trace：+3.1ms/步
+        # 空隙税与 count 全局化 AR 均由"无失衡也照付全价"引起）
+        if self.skew_threshold > 0 and not use_static:
+            cached = self._gate_layer_cache.get(layer_id)
+            if cached is not None and not cached[0] and cached[1] < self.skew_recheck_steps:
+                self._gate_layer_cache[layer_id] = (cached[0], cached[1] + 1)
+                self.gate_reject["skew_below_cached"] = (
+                    self.gate_reject.get("skew_below_cached", 0) + 1
+                )
+                return None
         fake_flat: torch.Tensor | None = None
         matrix: torch.Tensor | None = None
         if map_view is not None:
@@ -501,10 +532,8 @@ class LplbPlanner:
                 map_view, fake_flat, matrix = None, None, None
         if map_view is None:
             hist = torch.bincount(flat, minlength=tables.n_logical).to(torch.int32)
+        self.count_calls += 1
         w_hist = hist
-        # 静态表模式：分流比例来自重建时预解的 ratio_static（周期热度），
-        # map 只需本地计数——跳过热度 AR（静态比例与逐步热度无关）
-        use_static = self._static_active() and tables.ratio_static is not None
         if need_all_reduce and not use_static:
             w_hist = self._ar_buffer[: hist.numel()].copy_(hist)
             # ep_group 是 vllm GroupCoordinator(Patch)，torch.distributed 只接受
@@ -513,12 +542,17 @@ class LplbPlanner:
             dist.all_reduce(w_hist, group=pg)
         t1 = self._tick()
 
-        # ①½ 自适应触发：静态绑定口径的 rank 负载 max/mean 低于阈值 = 本批
-        # 已均衡，LPLB 无收益，整层回退静态绑定（决策 TTL 缓存，一步一次
-        # .item() 同步，摊到 26 层 <5µs/层）
-        if self.skew_threshold > 0 and not self._skew_ok(tables, w_hist):
-            self.gate_reject["skew_below"] = self.gate_reject.get("skew_below", 0) + 1
-            return None
+        # ①½ 自适应触发（新鲜判定 + 缓存回填）：静态绑定口径的 rank 负载
+        # max/mean 低于阈值 = 本批已均衡，LPLB 无收益，整层回退静态绑定。
+        # live 模式判定结果写入跨步缓存（驱动下个 N 步的 ①− 快速路径）；
+        # 决策 TTL 缓存，一步一次 .item() 同步，摊到 26 层 <5µs/层
+        if self.skew_threshold > 0:
+            ok = self._skew_ok(tables, w_hist)
+            if not use_static:
+                self._gate_layer_cache[layer_id] = (ok, 0)
+            if not ok:
+                self.gate_reject["skew_below"] = self.gate_reject.get("skew_below", 0) + 1
+                return None
 
         # ② solve（§4.2）：LP 输出每条边流向原件的比例
         # 静态表模式直接取预解比例；逐步模式走 NPU 内核（视图可映射时），
