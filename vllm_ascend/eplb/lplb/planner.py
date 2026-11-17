@@ -65,10 +65,6 @@ _REBUILD_LOG_EVERY = 26
 _SCATTER_ADD = 41
 _KEY_MASK = 0x7FFFFFFF
 
-# 自适应触发：偏斜度决策缓存有效期。批内 26 层共享一次 .item() 同步，
-# 摊薄后 <5µs/层；窗口取一个 forward 步的量级
-_SKEW_TTL_S = 0.05
-
 # 运行状态汇总日志的节流间隔（秒）。非 debug 模式下这是门控拒绝/求解失败
 # 等状态的唯一可见出口（§5-6 监控）
 _STAT_LOG_INTERVAL_S = 60.0
@@ -114,7 +110,6 @@ class LplbPlanner:
                 self.skew_threshold = 0.0
         else:
             self.skew_threshold = float(getattr(eplb_config, "lplb_skew_threshold", 0.0))
-        self._skew_cache: tuple[float, bool] = (0.0, True)
         # 自适应触发跨步判定（gate 在 count 之前）：每层缓存上次判定；
         # 上次判定"均衡"且未到复核间隔 → 连 count 都不跑直接回退静态绑定，
         # 稳态地板 = 每层每 N 步 1 次 count+判定（env 覆盖供验证窗口调参）
@@ -447,21 +442,22 @@ class LplbPlanner:
         """自适应触发判定：静态绑定口径 rank 负载 max/mean ≥ 阈值才值得分流。
 
         负载 = 固定专家负载（f_mat@w）+ 入域边原件侧负载（静态绑定全走原件）。
-        决策按 _SKEW_TTL_S 缓存：一步内 26 层共享一次 .item() 同步。
+
+        **必须是 (t, w) 的纯函数**（1117 q3_skew15 事故）：redirect 决策是全局
+        路由决定，8 个 rank 必须逐位一致——本函数曾被 50ms 墙钟 TTL 缓存且跨层
+        共享，各 rank 时钟相位差使判定分歧 → 有的 rank 跳过 count 的 all_reduce
+        而其他 rank 照进 → HCCL 集合通信不齐挂死（vector core timeout 击杀）。
+        任何缓存/共享语义（按步、按层）都只能建在跨 rank 确定性键上；
+        .item() 同步成本已由 ①− 跨步缓存摊薄到新鲜复核步，无需再省。
         """
-        now = time.monotonic()
-        if now - self._skew_cache[0] < _SKEW_TTL_S:
-            return self._skew_cache[1]
         try:
             w = w.float()
             loads = t.f_mat @ w
             loads.index_add_(0, t.w_rows[: t.n_edges].long(), w[t.edge_expert])
             skew = float((loads.max() / loads.mean().clamp(min=1.0)).item())
-            ok = skew >= self.skew_threshold
+            return skew >= self.skew_threshold
         except Exception:  # noqa: BLE001 —— 门控失败按触发处理（保守）
-            ok = True
-        self._skew_cache = (now, ok)
-        return ok
+            return True
 
     def _gate_open(self) -> bool:
         """运行期门控：只读内存缓存，返回后台线程最近一次刷新的结果。
@@ -544,8 +540,9 @@ class LplbPlanner:
 
         # ①½ 自适应触发（新鲜判定 + 缓存回填）：静态绑定口径的 rank 负载
         # max/mean 低于阈值 = 本批已均衡，LPLB 无收益，整层回退静态绑定。
-        # live 模式判定结果写入跨步缓存（驱动下个 N 步的 ①− 快速路径）；
-        # 决策 TTL 缓存，一步一次 .item() 同步，摊到 26 层 <5µs/层
+        # live 模式判定结果写入跨步缓存（驱动下个 N 步的 ①− 快速路径）。
+        # 判定为每层纯函数（_skew_ok 无任何 rank 本地状态）——跨 rank
+        # 逐位一致是集合通信正确性的硬前提，不允许墙钟/相位类输入
         if self.skew_threshold > 0:
             ok = self._skew_ok(tables, w_hist)
             if not use_static:
