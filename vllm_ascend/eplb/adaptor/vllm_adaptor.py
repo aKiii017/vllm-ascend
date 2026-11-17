@@ -153,8 +153,12 @@ class VllmEplbAdaptor:
         if eplb_config.enable_lplb:
             from vllm_ascend.eplb.lplb import init_lplb_planner
 
-            self.lplb_planner = init_lplb_planner(eplb_config, self.moe_layers)
-            logger.info("[lplb] LPLB planner enabled for %s layers", self.num_moe_layers)
+            try:
+                self.lplb_planner = init_lplb_planner(eplb_config, self.moe_layers)
+            except Exception as e:  # noqa: BLE001 —— LPLB 失败不击穿 EPLB 适配器
+                logger.warning("[lplb] planner init failed, LPLB disabled: %s", e)
+            else:
+                logger.info("[lplb] LPLB planner enabled for %s layers", self.num_moe_layers)
 
     def update_lplb_tables(
         self,

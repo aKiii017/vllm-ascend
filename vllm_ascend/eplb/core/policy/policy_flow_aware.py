@@ -397,7 +397,11 @@ class FlowAwareEplb(SwiftBalanceEplb):
         单层重放置核心（环语义冗余，无 swap 阶段）。"""
         placement = current_expert_table.numpy()
         self.num_layers, self.num_ranks, self.num_experts_per_rank = placement.shape
-        self.num_nodes = self.num_ranks // self.num_die_per_host
+        # num_die_per_host 来自 torch.npu.device_count()（父类）：NPU 不可见
+        # （CI/离线 UT）时为 0——按单机假设退化（die=ranks → num_nodes=1，
+        # 走本类核心路径），与单机服务（device_count==ranks_per_host）语义一致
+        die_per_host = self.num_die_per_host if self.num_die_per_host > 0 else self.num_ranks
+        self.num_nodes = self.num_ranks // die_per_host
         if self.num_nodes > 1:
             # 环语义按全机一份导出预算设计；多节点部署暂沿用父类按节点切分
             return super().rebalance_experts(current_expert_table, expert_workload, is_node_redundant)

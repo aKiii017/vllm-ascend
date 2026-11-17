@@ -109,7 +109,7 @@ class TestAscendConfig(unittest.TestCase):
         _, expert_map, log2phy, redundant_experts = init_eplb_config(eplb_config, 0, self.moe_config)
         gt_expert_map = torch.tensor([-1, -1, -1, -1, 0, 1, 2, 3])
         self.assertIsNone(log2phy)
-        self.assertTrue(torch.equal(expert_map, gt_expert_map))
+        self.assertTrue(torch.equal(expert_map.cpu(), gt_expert_map))
         self.assertEqual(redundant_experts, 0)
 
 
@@ -132,8 +132,8 @@ class TestLinearExpertMapCache(unittest.TestCase):
             _, second, _, _ = init_eplb_config(self.eplb_config, 1, self.moe_config)
 
         mock_determine.assert_called_once()
-        self.assertTrue(torch.equal(first, base_map))
-        self.assertTrue(torch.equal(second, base_map))
+        self.assertTrue(torch.equal(first.cpu(), base_map))
+        self.assertTrue(torch.equal(second.cpu(), base_map))
 
     def test_each_layer_gets_its_own_copy(self):
         base_map = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32)
@@ -156,8 +156,8 @@ class TestLinearExpertMapCache(unittest.TestCase):
             self.moe_config.ep_rank = 1
             _, second, _, _ = init_eplb_config(self.eplb_config, 0, self.moe_config)
 
-        self.assertTrue(torch.equal(first, rank0))
-        self.assertTrue(torch.equal(second, rank1))
+        self.assertTrue(torch.equal(first.cpu(), rank0))
+        self.assertTrue(torch.equal(second.cpu(), rank1))
         self.assertEqual(len(eplb_utils._LINEAR_EXPERT_MAP_CACHE), 2)
 
     def test_none_map_is_not_cloned(self):

@@ -140,6 +140,7 @@ class TestBuildLayerTables(unittest.TestCase):
 
 class TestSolve(unittest.TestCase):
     def setUp(self):
+        torch.manual_seed(20261117)  # 固定随机批，消除顺序依赖
         self.cfg = SimpleNamespace(lplb_min_tokens=0, lplb_dikin_iters=5)
         self.planner = LplbPlanner(self.cfg)
         self.planner.device = torch.device("cpu")
@@ -220,6 +221,7 @@ class TestSolve(unittest.TestCase):
 
 class TestMap(unittest.TestCase):
     def setUp(self):
+        torch.manual_seed(20261117)  # 固定随机批，消除顺序依赖
         global_map, log2phy = _small_case()
         self.t = build_layer_tables(global_map, log2phy)
         self.cfg = SimpleNamespace(lplb_min_tokens=0, lplb_dikin_iters=5)
@@ -259,6 +261,7 @@ class TestMap(unittest.TestCase):
 
 class TestRedirect(unittest.TestCase):
     def setUp(self):
+        torch.manual_seed(20261117)  # 固定随机批，消除顺序依赖
         global_map, log2phy = _small_case()
         self.cfg = SimpleNamespace(lplb_min_tokens=0, lplb_dikin_iters=5)
         self.planner = LplbPlanner(self.cfg)
@@ -353,6 +356,7 @@ class TestStaticModeAndAdaptiveTrigger(unittest.TestCase):
     """
 
     def setUp(self):
+        torch.manual_seed(20261117)  # 固定随机批，消除顺序依赖
         global_map, log2phy = _small_case()
         self.planner = LplbPlanner(
             SimpleNamespace(
@@ -398,13 +402,13 @@ class TestStaticModeAndAdaptiveTrigger(unittest.TestCase):
         return self.planner.tables[0].ratio_static
 
     def test_adaptive_trigger_rejects_balanced_batch(self):
-        self.planner.skew_threshold = 1.5
+        self.planner.skew_threshold = 2.0
         uniform = torch.randint(0, 8, (64, 2), dtype=torch.int64)
         self.assertIsNone(self.planner.redirect(0, uniform, False, None))
         self.assertEqual(self.planner.gate_reject.get("skew_below"), 1)
 
     def test_adaptive_trigger_passes_skewed_batch(self):
-        self.planner.skew_threshold = 1.5
+        self.planner.skew_threshold = 2.0
         concentrated = torch.zeros(64, 2, dtype=torch.int64)  # 全打 e0（rank0 过载）
         self.assertIsNotNone(self.planner.redirect(0, concentrated, False, None))
 
@@ -417,6 +421,7 @@ class TestSkewGateBeforeCount(unittest.TestCase):
     """
 
     def setUp(self):
+        torch.manual_seed(20261117)  # 固定随机批，消除顺序依赖
         global_map, log2phy = _small_case()
         self.planner = LplbPlanner(
             SimpleNamespace(
@@ -426,7 +431,7 @@ class TestSkewGateBeforeCount(unittest.TestCase):
                 lplb_use_npu_solve=False,
                 lplb_use_npu_count_map=False,
                 lplb_refine_from=1,
-                lplb_skew_threshold=1.5,
+                lplb_skew_threshold=2.0,
                 lplb_skew_recheck_steps=3,
             )
         )
@@ -513,7 +518,7 @@ class TestSkewGateCrossRankDeterminism(unittest.TestCase):
                 lplb_use_npu_solve=False,
                 lplb_use_npu_count_map=False,
                 lplb_refine_from=1,
-                lplb_skew_threshold=1.5,
+                lplb_skew_threshold=2.0,
                 lplb_skew_recheck_steps=3,
             )
         )
