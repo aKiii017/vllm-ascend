@@ -139,6 +139,7 @@ class LplbPlanner:
         self._pipe_buf: torch.Tensor | None = None  # [n_layers, max_n_logical] int32
         self._pipe_ar: torch.Tensor | None = None   # 同尺寸 AR 缓冲
         self._pipe_ratio_edges: dict[int, torch.Tensor] = {}  # 上一步 solve 结果
+        self._pipe_flags_dev: dict[int, torch.Tensor | None] = {}  # 设备侧判定 flag
         self._pipe_valid: set[int] = set()  # ratio 可用（上一步判定通过）的层
         self._pipe_fresh: set[int] = set()  # 本合格步已写 count 的层
         self._pipe_last_layer: int = -1
@@ -627,12 +628,21 @@ class LplbPlanner:
         self._pipe_ar = torch.zeros_like(self._pipe_buf)
 
     def _pipe_flush(self) -> None:
-        """处理挂起 buffer：1 次合并 AR → 批量判定（1 次 host 同步）→ 逐层 solve。
+        """处理挂起 buffer：1 次合并 AR → 设备侧判定 → 全量 solve，零 host 同步。
 
-        产出本步各层可用的 ratio_edges（设备侧，流序保证先于同层 map 完成），
-        并回填 ①− 跨步缓存。层集合跨 rank 一致（①− 状态 rank 一致），
-        AR 参与逐 bit 对齐——与老路径同判据。
+        1118 v2（F 窗 trace 定位）：v1 的 tolist 同步在步首造成 1-2ms host 阻塞，
+        各 rank 时长不一 → 步首失步脉冲 → 模型自身 1155 次 AR 的 p50 从 390µs
+        涨到 996µs（+700ms/窗，摊入 TTFT 即 +4.4% 残留）。v2 去同步化：
+        - 判定 flag 留设备侧（skew >= threshold 的 0 维 bool tensor）；
+        - solve 对全部到期层无条件入队（~3 层 × 114µs，浪费可忽略）；
+        - map 消费时设备侧选择 ratio = where(flag, solved, 1.0)
+          （flag 假 = 全走原件 = 静态绑定语义）；
+        - host 的 G-skip/激活位从上一次 flush 的旧 flag 读（旧张量早已算完，
+          读取零等待）——跳过决策滞后两步（与既有一步滞后同类）。
+        层集合跨 rank 一致（①− 状态 rank 一致），AR 参与逐 bit 对齐。
         """
+        # 先收割上一轮的设备 flag（零等待）→ 更新 host 侧状态
+        self._pipe_harvest_flags()
         if not self._pipe_fresh:
             return
         layers = sorted(self._pipe_fresh)
@@ -644,24 +654,15 @@ class LplbPlanner:
         if pg is not None:
             dist.all_reduce(w, group=pg)
         w2d = w.view_as(self._pipe_buf)
-        # 批量判定：逐层设备侧算 skew（零同步），一次 .tolist() 拉回
-        ok_map: dict[int, bool] = {}
-        if self.skew_threshold > 0:
-            skews = torch.stack([
-                self._skew_value(self.tables[L], w2d[L, : self.tables[L].n_logical])
-                for L in layers
-            ])
-            ok_map = dict(zip(layers, [s >= self.skew_threshold for s in skews.tolist()]))
         for L in layers:
             t = self.tables[L]
             w_l = w2d[L, : t.n_logical]
-            ok = ok_map.get(L, True)  # threshold=0 无判定，与老路径一致视作通过
+            # 判定 flag：设备侧 0 维 bool（threshold=0 时恒真，与老路径一致）
             if self.skew_threshold > 0:
-                self._gate_layer_cache[L] = (ok, 0)
-                if not ok:
-                    self.gate_reject["skew_below"] = self.gate_reject.get("skew_below", 0) + 1
-                    self._pipe_valid.discard(L)
-                    continue
+                flag = self._skew_value(t, w_l) >= self.skew_threshold
+            else:
+                flag = None
+            # solve 无条件入队（map 时按 flag 设备侧选用）
             view = self.npu_views.get(L)
             try:
                 if view is not None:
@@ -672,9 +673,29 @@ class LplbPlanner:
                 self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
                 ratio_edges = self._solve(t, w_l.float())
             self._pipe_ratio_edges[L] = ratio_edges
+            self._pipe_flags_dev[L] = flag
             self._pipe_valid.add(L)
         for L in layers:
             self._pipe_buf[L].zero_()
+
+    def _pipe_harvest_flags(self) -> None:
+        """读取上一轮 flush 的设备 flag（值早已算完，tolist 即回）→ 更新
+        G-skip 缓存 / 观测计数 / 本层激活位。跨 rank 逐位一致（flag 是
+        AR 后数据的确定函数）。"""
+        if not self._pipe_flags_dev:
+            return
+        for L, flag in list(self._pipe_flags_dev.items()):
+            if flag is None:  # threshold=0：无判定，视作通过
+                ok = True
+            else:
+                ok = bool(flag.item())
+                self.gate_reject.setdefault("skew_below" if not ok else "skew_pass", 0)
+                self.gate_reject["skew_below" if not ok else "skew_pass"] = (
+                    self.gate_reject["skew_below" if not ok else "skew_pass"] + 1)
+            self._gate_layer_cache[L] = (ok, 0)
+            if not ok:
+                self._pipe_valid.discard(L)
+        self._pipe_flags_dev = {}
 
     def _redirect_pipelined(
         self,
@@ -717,10 +738,14 @@ class LplbPlanner:
         self._pipe_fresh.add(layer_id)
         self.count_calls += 1
 
-        # map：上一步判定通过且 ratio 在 → 分流；否则回退静态绑定
+        # map：ratio 在（host 侧滞后有效性）→ 分流；设备 flag 假则 ratio=1
+        #（全走原件 = 静态绑定语义）——选择在设备侧完成，无 host 同步
         if layer_id not in self._pipe_valid:
             return None
         ratio_edges = self._pipe_ratio_edges[layer_id]
+        flag = self._pipe_flags_dev.get(layer_id)
+        if flag is not None:
+            ratio_edges = torch.where(flag, ratio_edges, torch.ones_like(ratio_edges))
         out = self._map_stage(
             layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix)
         return out.reshape(topk_ids.shape).to(topk_ids.dtype)

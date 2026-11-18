@@ -128,15 +128,25 @@ class TestPipelinedBasic(unittest.TestCase):
 class TestPipelinedGate(unittest.TestCase):
 
     def test_verdict_reject_propagates_to_next_step(self):
+        # v2 去同步化：判定 flag 留设备侧，host 在下一次 flush 收割——拒绝比
+        # v1 多滞后一个 flush（步 4 的均衡计数在步 5 flush 判定、步 6 生效）
         p = _make_planner(threshold=2.0)
         _run_step(p, _concentrated())  # 步 1 偏斜批
-        outs = _run_step(p, _concentrated())  # 步 2：flush 判定过 → 分流
+        outs = _run_step(p, _concentrated())  # 步 2：flush 解出偏斜 ratio → 分流
         self.assertTrue(all(o is not None for o in outs))
-        outs = _run_step(p, _uniform_exact())  # 步 3：均衡批写 buffer
-        self.assertTrue(all(o is not None for o in outs))  # 仍用步 2 偏斜 ratio
-        outs = _run_step(p, _uniform_exact())  # 步 4：flush 均衡判定 → 全层拒绝
+        outs = _run_step(p, _uniform_exact())  # 步 3：均衡批写 buffer（map 仍用偏斜 ratio）
+        self.assertTrue(all(o is not None for o in outs))
+        _run_step(p, _uniform_exact())  # 步 4：均衡计数入 buffer
+        outs = _run_step(p, _uniform_exact())  # 步 5：flush 收割均衡 flag；首层 ①−
+        # 检查先于本步 flush → 首层走 identity-ratio map（非 None 但语义=静态
+        # 绑定），次层起 G-skip 生效
+        self.assertIsNotNone(outs[0])
+        self.assertIsNone(outs[1])
+        outs = _run_step(p, _uniform_exact())  # 步 6：全层 G-skip 生效
         self.assertTrue(all(o is None for o in outs))
-        self.assertEqual(p.gate_reject.get("skew_below"), 2)  # 两层各一
+        # 全层跳过的步不进流水分支 → flush 不触发 → 旧 flag 挂起待恢复计数时
+        # 收割（自恢复设计）——本序列只收割了一次：below=2（两层各一）
+        self.assertEqual(p.gate_reject.get("skew_below"), 2)
 
     def test_rebuild_invalidates_pipe_ratio(self):
         p = _make_planner()
