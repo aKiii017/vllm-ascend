@@ -100,8 +100,12 @@ class LplbPlanner:
         # ratio_static），"live"/缺省 = 逐步求解
         self.mode_file: str = os.environ.get("LPLB_ASCEND_MODE_FILE", "")
         self._mode_cache: tuple[float, str] = (0.0, "live")
-        # 自适应触发：静态绑定口径的 rank 负载 max/mean 低于阈值时跳过本步
-        # LPLB（均衡批无收益，省 solve+map）。0=关闭。env 覆盖供验证窗口调参
+        # 自适应触发：rank 负载 max/mean 低于阈值时跳过本步 LPLB（均衡批无
+        # 收益，省 solve+map）。0=关闭。env 覆盖供验证窗口调参。
+        # 判定口径 skew_metric（1118 断环）："static" = 静态绑定负载（f_mat+
+        # 入域边原件侧；地板 ~1.19，阈值须 ≥1.3 且受 §35 反馈环困扰）；
+        # "slot" = 槽位负载（二实例 0.5/0.5 分摊，与 EPLB 槽位 imbalance 同
+        # 目标、与 1.0 对齐；门控行为不改变其放置目标 → 反馈环断开）。
         env_skew = os.environ.get("LPLB_ASCEND_SKEW_THRESHOLD", "")
         if env_skew:
             try:
@@ -110,6 +114,9 @@ class LplbPlanner:
                 self.skew_threshold = 0.0
         else:
             self.skew_threshold = float(getattr(eplb_config, "lplb_skew_threshold", 0.0))
+        env_metric = os.environ.get("LPLB_ASCEND_SKEW_METRIC", "")
+        self.skew_metric: str = env_metric or str(
+            getattr(eplb_config, "lplb_skew_metric", "static"))
         # 自适应触发跨步判定（gate 在 count 之前）：每层缓存上次判定；
         # 上次判定"均衡"且未到复核间隔 → 连 count 都不跑直接回退静态绑定，
         # 稳态地板 = 每层每 N 步 1 次 count+判定（env 覆盖供验证窗口调参）
@@ -439,9 +446,13 @@ class LplbPlanner:
         )
 
     def _skew_ok(self, t: LayerTables, w: torch.Tensor) -> bool:
-        """自适应触发判定：静态绑定口径 rank 负载 max/mean ≥ 阈值才值得分流。
+        """自适应触发判定：rank 负载 max/mean ≥ 阈值才值得分流。
 
-        负载 = 固定专家负载（f_mat@w）+ 入域边原件侧负载（静态绑定全走原件）。
+        口径由 skew_metric 决定（1118 断环）：
+        - "static"：静态绑定负载 = 固定专家（f_mat@w）+ 入域边原件侧（静态绑定
+          全走原件）。地板 ~1.19（§33），且门控关闭经 EPLB 热度反馈推高自身（§35）。
+        - "slot"：槽位负载 = slot_mat@w（二实例 0.5/0.5、出域 1/n），与 EPLB
+          槽位 imbalance 同目标、与 1.0 对齐；门控关闭不改变其放置目标 → 断环。
 
         **必须是 (t, w) 的纯函数**（1117 q3_skew15 事故）：redirect 决策是全局
         路由决定，8 个 rank 必须逐位一致——本函数曾被 50ms 墙钟 TTL 缓存且跨层
@@ -452,8 +463,11 @@ class LplbPlanner:
         """
         try:
             w = w.float()
-            loads = t.f_mat @ w
-            loads.index_add_(0, t.w_rows[: t.n_edges].long(), w[t.edge_expert])
+            if self.skew_metric == "slot":
+                loads = t.slot_mat @ w
+            else:
+                loads = t.f_mat @ w
+                loads.index_add_(0, t.w_rows[: t.n_edges].long(), w[t.edge_expert])
             skew = float((loads.max() / loads.mean().clamp(min=1.0)).item())
             return skew >= self.skew_threshold
         except Exception:  # noqa: BLE001 —— 门控失败按触发处理（保守）

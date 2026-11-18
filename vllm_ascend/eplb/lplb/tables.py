@@ -55,6 +55,12 @@ class LayerTables:
     w_rows: torch.Tensor  # [2E] int64，w 系数在 A 中的行（origin/host 各一）
     w_cols: torch.Tensor  # [2E] int64，w 系数在 A 中的列（a_e 列 / b_e 列）
     f_mat: torch.Tensor  # [R, n_logical] float32，固定负载矩阵（f = f_mat @ w）
+    # [R, n_logical] float32，槽位负载矩阵（1118 断环口径）：固定专家 one-hot、
+    # 二实例专家 0.5/0.5 分摊、出域 1/n——与 EPLB 槽位 imbalance 同目标。
+    # 静态绑定口径（f_mat+原件侧）的地板 ~1.19（§33），且门控关闭会通过 EPLB
+    # 热度反馈推高自身（§35 反馈环）；槽位口径与 1.0 对齐且门控行为不改变
+    # 其放置目标——判定换此口径可断环。
+    slot_mat: torch.Tensor
     b_static: torch.Tensor  # [NC] float32，边行部分恒 1，rank 行高频填 -f_r
     c_vec: torch.Tensor  # [NV] float32，c[m]=1, c[x_M]=BIG_M_COST
     in_scope: torch.Tensor  # [n_logical] bool，入域掩码
@@ -163,6 +169,14 @@ def build_layer_tables(
     b_static = torch.zeros(nc, dtype=torch.float32)
     b_static[ep_size:] = 1.0  # 边行右端
 
+    # 槽位负载矩阵：固定/出域沿用 f_mat，二实例边在两 rank 各 0.5
+    # （(rank, expert) 索引对无重复：每条边在两半各出现一次且 rank 不同）
+    slot_mat = f_mat.clone()
+    if n_edges > 0:
+        e_e = torch.tensor(edge_expert, dtype=torch.int64)
+        slot_mat[w_rows[:n_edges], e_e] = slot_mat[w_rows[:n_edges], e_e] + 0.5
+        slot_mat[w_rows[n_edges:], e_e] = slot_mat[w_rows[n_edges:], e_e] + 0.5
+
     c_vec = torch.zeros(nv, dtype=torch.float32)
     c_vec[2 * n_edges + ep_size] = 1.0  # m
     c_vec[nv - 1] = BIG_M_COST  # x_M
@@ -182,6 +196,7 @@ def build_layer_tables(
         w_rows=w_rows,
         w_cols=w_cols,
         f_mat=f_mat,
+        slot_mat=slot_mat,
         b_static=b_static,
         c_vec=c_vec,
         in_scope=edge_of_expert >= 0,
