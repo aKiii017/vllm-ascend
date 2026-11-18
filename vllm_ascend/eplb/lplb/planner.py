@@ -131,6 +131,18 @@ class LplbPlanner:
         self._gate_layer_cache: dict[int, tuple[bool, int]] = {}  # layer -> (上次判定, 距判定步数)
         self.count_calls: int = 0  # count 实际执行次数（缓存跳过不计；metrics 暴露）
         self._last_stat_log = 0.0  # 上次汇总日志的 monotonic 时刻
+        # 步级流水模式（1118 §28 修复②，env 默认关）：count 写合并 buffer、map 用
+        # 上一步 ratio、下一步首层一次合并 AR（26 次 → 1 次）+ 批量判定（26 次
+        # host 同步 → 1 次）+ solve 异步入队。仅 need_all_reduce 路径生效；
+        # 语义变化 = ratio 滞后一个合格步（热度相关性强，可接受，见 §36 设计）
+        self.pipelined: bool = os.environ.get("LPLB_ASCEND_PIPELINED", "0") == "1"
+        self._pipe_buf: torch.Tensor | None = None  # [n_layers, max_n_logical] int32
+        self._pipe_ar: torch.Tensor | None = None   # 同尺寸 AR 缓冲
+        self._pipe_ratio_edges: dict[int, torch.Tensor] = {}  # 上一步 solve 结果
+        self._pipe_valid: set[int] = set()  # ratio 可用（上一步判定通过）的层
+        self._pipe_fresh: set[int] = set()  # 本合格步已写 count 的层
+        self._pipe_last_layer: int = -1
+        self._pipe_ep_group = None
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
         # solve 内核精化起点（1=每步精化，5=仅末步精化省 ~40% solve 耗时）；
@@ -428,8 +440,11 @@ class LplbPlanner:
             if map_view is not None:
                 map_view = map_view.to_device(self.device)
         self.tables[layer_id] = tables
-        # 放置已变 → 静态绑定口径负载随之变化，该层自适应触发判定失效
+        # 放置已变 → 静态绑定口径负载随之变化，该层自适应触发判定失效；
+        # 步级流水的上一步 ratio 也随旧表作废（防新放置配旧比例）
         self._gate_layer_cache.pop(layer_id, None)
+        self._pipe_valid.discard(layer_id)
+        self._pipe_ratio_edges.pop(layer_id, None)
         if view is not None:
             self.npu_views[layer_id] = view
         else:
@@ -462,16 +477,21 @@ class LplbPlanner:
         .item() 同步成本已由 ①− 跨步缓存摊薄到新鲜复核步，无需再省。
         """
         try:
-            w = w.float()
-            if self.skew_metric == "slot":
-                loads = t.slot_mat @ w
-            else:
-                loads = t.f_mat @ w
-                loads.index_add_(0, t.w_rows[: t.n_edges].long(), w[t.edge_expert])
-            skew = float((loads.max() / loads.mean().clamp(min=1.0)).item())
-            return skew >= self.skew_threshold
+            skew = self._skew_value(t, w)
+            return bool((skew >= self.skew_threshold).item())
         except Exception:  # noqa: BLE001 —— 门控失败按触发处理（保守）
             return True
+
+    def _skew_value(self, t: LayerTables, w: torch.Tensor) -> torch.Tensor:
+        """_skew_ok 的设备侧数值（0 维 tensor，不做 host 同步）——
+        供步级流水模式批量判定：逐层算完后一次 .tolist() 拉回，26 次同步 → 1 次。"""
+        w = w.float()
+        if self.skew_metric == "slot":
+            loads = t.slot_mat @ w
+        else:
+            loads = t.f_mat @ w
+            loads.index_add_(0, t.w_rows[: t.n_edges].long(), w[t.edge_expert])
+        return loads.max() / loads.mean().clamp(min=1.0)
 
     def _gate_open(self) -> bool:
         """运行期门控：只读内存缓存，返回后台线程最近一次刷新的结果。
@@ -527,6 +547,10 @@ class LplbPlanner:
                     self.gate_reject.get("skew_below_cached", 0) + 1
                 )
                 return None
+        # 步级流水（§28 修复②）：MC2/AllToAll 路径改走合并 AR + 上一步 ratio
+        if self.pipelined and not use_static and need_all_reduce:
+            return self._redirect_pipelined(
+                layer_id, topk_ids, flat, tables, ep_group, view, map_view)
         fake_flat: torch.Tensor | None = None
         matrix: torch.Tensor | None = None
         if map_view is not None:
@@ -582,10 +606,145 @@ class LplbPlanner:
         ratio[tables.edge_expert] = ratio_edges
         t2 = self._tick()
 
-        # ③ map（§4.3）：精确整数分流，确定性打散
-        # 内核档：o_weight 用视图空间比例（flip 前的内核直出语义）；
-        # 内核打散 (cnt*499+41)%total 在 499|n_e 时退化为 499 量子化（§2.5 原实现
-        # 缺陷，内核忠实继承），debug 自检容差随之放宽
+        # ③ map（§4.3）：精确整数分流，确定性打散（提取为 _map_stage 新老路径共用）
+        out = self._map_stage(
+            layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix)
+        t3 = self._tick()
+
+        if self.debug:
+            self._log_call(layer_id, topk_ids, tables, ratio, hist, out, t0, t1, t2, t3)
+        return out.reshape(topk_ids.shape).to(topk_ids.dtype)
+
+    # ---------------- 步级流水（§28 修复②，LPLB_ASCEND_PIPELINED=1） ----------------
+
+    def _ensure_pipe_buffers(self, device: torch.device) -> None:
+        """合并 count buffer / AR buffer 懒分配（首次流水调用时）。"""
+        if self._pipe_buf is not None:
+            return
+        n_layers = max(self.tables) + 1
+        max_log = max(t.n_logical for t in self.tables.values())
+        self._pipe_buf = torch.zeros(n_layers, max_log, dtype=torch.int32, device=device)
+        self._pipe_ar = torch.zeros_like(self._pipe_buf)
+
+    def _pipe_flush(self) -> None:
+        """处理挂起 buffer：1 次合并 AR → 批量判定（1 次 host 同步）→ 逐层 solve。
+
+        产出本步各层可用的 ratio_edges（设备侧，流序保证先于同层 map 完成），
+        并回填 ①− 跨步缓存。层集合跨 rank 一致（①− 状态 rank 一致），
+        AR 参与逐 bit 对齐——与老路径同判据。
+        """
+        if not self._pipe_fresh:
+            return
+        layers = sorted(self._pipe_fresh)
+        self._pipe_fresh = set()
+        w = self._pipe_ar.view(-1).copy_(self._pipe_buf.view(-1))
+        pg = None
+        if self._pipe_ep_group is not None:
+            pg = getattr(self._pipe_ep_group, "device_group", self._pipe_ep_group)
+        if pg is not None:
+            dist.all_reduce(w, group=pg)
+        w2d = w.view_as(self._pipe_buf)
+        # 批量判定：逐层设备侧算 skew（零同步），一次 .tolist() 拉回
+        ok_map: dict[int, bool] = {}
+        if self.skew_threshold > 0:
+            skews = torch.stack([
+                self._skew_value(self.tables[L], w2d[L, : self.tables[L].n_logical])
+                for L in layers
+            ])
+            ok_map = dict(zip(layers, [s >= self.skew_threshold for s in skews.tolist()]))
+        for L in layers:
+            t = self.tables[L]
+            w_l = w2d[L, : t.n_logical]
+            ok = ok_map.get(L, True)  # threshold=0 无判定，与老路径一致视作通过
+            if self.skew_threshold > 0:
+                self._gate_layer_cache[L] = (ok, 0)
+                if not ok:
+                    self.gate_reject["skew_below"] = self.gate_reject.get("skew_below", 0) + 1
+                    self._pipe_valid.discard(L)
+                    continue
+            view = self.npu_views.get(L)
+            try:
+                if view is not None:
+                    ratio_edges = self._solve_npu(view, w_l)
+                else:
+                    ratio_edges = self._solve(t, w_l.float())
+            except Exception:
+                self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
+                ratio_edges = self._solve(t, w_l.float())
+            self._pipe_ratio_edges[L] = ratio_edges
+            self._pipe_valid.add(L)
+        for L in layers:
+            self._pipe_buf[L].zero_()
+
+    def _redirect_pipelined(
+        self,
+        layer_id: int,
+        topk_ids: torch.Tensor,
+        flat: torch.Tensor,
+        tables: LayerTables,
+        ep_group,
+        view,
+        map_view,
+    ) -> torch.Tensor | None:
+        """步级流水路径：本层 count 写合并 buffer，map 用上一步 ratio。
+
+        步边界检测 = 层号回卷（递增序列出现 ≤ 即新步）。稀疏参与下边界可能
+        滞后 1-2 个合格步（层号未回卷时 buffer 跨步累积"各层最新计数"），
+        该混合语义跨 rank 一致、无集合通信风险，热工上可接受（v1 已知近似）。
+        ratio 滞后一个合格步：分流比例来自上一批的热度（相关性强）。
+        """
+        if layer_id <= self._pipe_last_layer:
+            self._pipe_flush()
+        self._pipe_last_layer = layer_id
+        self._pipe_ep_group = ep_group
+        self._ensure_pipe_buffers(flat.device)
+
+        # count（同老路径：内核档含假逻辑空间翻译）
+        fake_flat: torch.Tensor | None = None
+        matrix: torch.Tensor | None = None
+        if map_view is not None:
+            try:
+                fake_flat = map_view.log2fake[flat]
+                total_256, matrix = torch.ops.lplb_npu.count_idx(
+                    fake_flat, self._n_sms, 256)
+                hist = total_256[map_view.log2fake].to(torch.int32)
+            except Exception:
+                self.gate_reject["npu_count_error"] = self.gate_reject.get("npu_count_error", 0) + 1
+                map_view, fake_flat, matrix = None, None, None
+        if map_view is None:
+            hist = torch.bincount(flat, minlength=tables.n_logical).to(torch.int32)
+        self._pipe_buf[layer_id, : tables.n_logical].copy_(hist)
+        self._pipe_fresh.add(layer_id)
+        self.count_calls += 1
+
+        # map：上一步判定通过且 ratio 在 → 分流；否则回退静态绑定
+        if layer_id not in self._pipe_valid:
+            return None
+        ratio_edges = self._pipe_ratio_edges[layer_id]
+        out = self._map_stage(
+            layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix)
+        return out.reshape(topk_ids.shape).to(topk_ids.dtype)
+
+    def _map_stage(
+        self,
+        layer_id: int,
+        tables: LayerTables,
+        flat: torch.Tensor,
+        hist: torch.Tensor,
+        ratio_edges: torch.Tensor,
+        view,
+        map_view,
+        fake_flat: torch.Tensor | None,
+        matrix: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """③ map（§4.3）：精确整数分流，确定性打散（新老路径共用）。
+
+        内核档：o_weight 用视图空间比例（flip 前的内核直出语义）；
+        内核打散 (cnt*499+41)%total 在 499|n_e 时退化为 499 量子化（§2.5
+        原实现缺陷，内核忠实继承），debug 自检容差随之放宽。
+        """
+        ratio = torch.zeros(tables.n_logical, dtype=torch.float32, device=flat.device)
+        ratio[tables.edge_expert] = ratio_edges
         if map_view is not None:
             try:
                 o_weight = torch.full(
@@ -601,7 +760,7 @@ class LplbPlanner:
                     map_view.o2r,
                     map_view.phy2log,
                     self._n_sms,
-                    256,  # block_dim，同上
+                    256,  # block_dim，同 count
                 )
                 out = map_view.out_translate[mapped_fake]
             except Exception:
@@ -609,11 +768,7 @@ class LplbPlanner:
                 out = self._map(tables, ratio, hist, flat)
         else:
             out = self._map(tables, ratio, hist, flat)
-        t3 = self._tick()
-
-        if self.debug:
-            self._log_call(layer_id, topk_ids, tables, ratio, hist, out, t0, t1, t2, t3)
-        return out.reshape(topk_ids.shape).to(topk_ids.dtype)
+        return out
 
     # ---------------- debug 计时与日志 ----------------
 
