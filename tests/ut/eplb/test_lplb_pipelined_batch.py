@@ -185,3 +185,32 @@ class TestBatchHelpers(unittest.TestCase):
                 pv = i * 100.0 + k
                 want = (1.0 - pv) if k % 2 == 0 else pv
                 self.assertAlmostEqual(float(r[i, k]), want, places=5)
+
+
+class TestMapBufPersistence(unittest.TestCase):
+    """v4 持久 map 缓冲：重复调用输出恒等（无残留态）+ 表重建失效重建。"""
+
+    def test_repeated_calls_identical(self):
+        a = _make_planner(0.0)
+        for _ in range(2):
+            _run_step(a, _concentrated())  # 预热：越过首步无 ratio 的冷启动
+        outs1 = [_run_step(a, _concentrated()) for _ in range(3)]
+        outs2 = [_run_step(a, _concentrated()) for _ in range(3)]
+        for x, y in zip(outs1, outs2):
+            for u, v in zip(x, y):
+                self.assertEqual(u is None, v is None)
+                if u is not None:
+                    self.assertTrue(torch.equal(u, v))
+        self.assertTrue(a._map_bufs)  # 缓冲已建立且被复用
+
+    def test_map_bufs_invalidated_on_rebuild(self):
+        p = _make_planner(0.0)
+        _run_step(p, _concentrated())
+        _run_step(p, _concentrated())
+        self.assertTrue(p._map_bufs)
+        old = p._map_bufs.get(0)
+        global_map, log2phy = _two_layer_case()
+        p.update_layer_tables(0, global_map, log2phy.clone(), heat=torch.ones(8))
+        self.assertNotIn(0, p._map_bufs)  # 已失效
+        _run_step(p, _concentrated())
+        self.assertIsNot(p._map_bufs.get(0), old)  # 重建后是新缓冲

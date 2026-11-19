@@ -151,6 +151,11 @@ class LplbPlanner:
         # 重置）。1119 v3 首上卡教训：提取处 reshape 遗漏（1D vs 2D where），
         # CPU UT 无内核不可达该路径 → 除修复外加本保险 + 形状单测
         self._pipe_batch_ok: bool = True
+        # v4 持久缓冲（1119 v3 trace 定位：Cast→[~14ms]→Fill 分配停等，慢相位
+        # 下阻塞式分配抽干设备队列）。count 的 gather/hist 与 map 段的
+        # zeros/full/ones 全部改预分配复用，消除 Fill 类分配位点；随表重建失效
+        self._map_bufs: dict[int, dict] = {}
+        self._hist_tmp: torch.Tensor | None = None
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
         # solve 内核精化起点（1=每步精化，5=仅末步精化省 ~40% solve 耗时）；
@@ -455,6 +460,7 @@ class LplbPlanner:
         self._pipe_ratio_edges.pop(layer_id, None)
         self._pipe_prep = None  # 视图/表已变，flush 批量预置整体重建
         self._pipe_batch_ok = True  # 新放置给批化路径一次新机会（失败即回退 v2）
+        self._map_bufs.pop(layer_id, None)  # v4：边数/形状随新表变，持久缓冲重建
         if view is not None:
             self.npu_views[layer_id] = view
         else:
@@ -884,7 +890,16 @@ class LplbPlanner:
                 fake_flat = map_view.log2fake[flat]
                 total_256, matrix = torch.ops.lplb_npu.count_idx(
                     fake_flat, self._n_sms, 256)
-                hist = total_256[map_view.log2fake].to(torch.int32)
+                # v4：持久 hist 缓冲（gather out= 直写，消掉 gather+to 两次分配；
+                # dtype 随内核输出定，copy_ 进 int32 buffer 时自动转换）
+                n_log = tables.n_logical
+                if (self._hist_tmp is None or self._hist_tmp.numel() < n_log
+                        or self._hist_tmp.dtype != total_256.dtype
+                        or self._hist_tmp.device != total_256.device):
+                    self._hist_tmp = torch.zeros(
+                        max(256, n_log), dtype=total_256.dtype, device=total_256.device)
+                hist = self._hist_tmp[:n_log]
+                torch.gather(total_256, 0, map_view.log2fake, out=hist)
             except Exception:
                 self.gate_reject["npu_count_error"] = self.gate_reject.get("npu_count_error", 0) + 1
                 map_view, fake_flat, matrix = None, None, None
@@ -901,10 +916,31 @@ class LplbPlanner:
         ratio_edges = self._pipe_ratio_edges[layer_id]
         flag = self._pipe_flags_dev.get(layer_id)
         if flag is not None:
-            ratio_edges = torch.where(flag, ratio_edges, torch.ones_like(ratio_edges))
+            # v4：持久 ones（ones_like 分配+Fill 是实测停等位点之一）
+            bufs = self._ensure_map_bufs(layer_id, tables, ratio_edges.device)
+            ratio_edges = torch.where(
+                flag, ratio_edges, bufs["ones"][: ratio_edges.numel()])
         out = self._map_stage(
             layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix)
         return out.reshape(topk_ids.shape).to(topk_ids.dtype)
+
+    def _ensure_map_bufs(self, layer_id: int, tables: "LayerTables", device) -> dict:
+        """v4 持久 map 缓冲（ratio/ow/ones）：形状随表重建变，惰性重建。
+        消除 map 段 zeros/full/ones_like 的分配+Fill 位点（慢相位分配停等）。"""
+        bufs = self._map_bufs.get(layer_id)
+        if (bufs is None
+                or bufs["ratio"].numel() != tables.n_logical
+                or bufs["ow"].numel() != tables.ep_size * 2
+                or bufs["ones"].numel() < max(tables.n_edges, 1)
+                or bufs["ratio"].device != device):
+            bufs = {
+                "ratio": torch.zeros(tables.n_logical, dtype=torch.float32, device=device),
+                "ow": torch.full(
+                    (tables.ep_size * 2,), FALLBACK_RATIO, dtype=torch.float32, device=device),
+                "ones": torch.ones(max(tables.n_edges, 1), dtype=torch.float32, device=device),
+            }
+            self._map_bufs[layer_id] = bufs
+        return bufs
 
     def _map_stage(
         self,
@@ -924,14 +960,15 @@ class LplbPlanner:
         内核打散 (cnt*499+41)%total 在 499|n_e 时退化为 499 量子化（§2.5
         原实现缺陷，内核忠实继承），debug 自检容差随之放宽。
         """
-        ratio = torch.zeros(tables.n_logical, dtype=torch.float32, device=flat.device)
+        # v4：持久缓冲复用（zero_/fill_ 有清零内核但无分配——分配才是停等源）
+        bufs = self._ensure_map_bufs(layer_id, tables, flat.device)
+        ratio = bufs["ratio"]
+        ratio.zero_()
         ratio[tables.edge_expert] = ratio_edges
         if map_view is not None:
             try:
-                o_weight = torch.full(
-                    (1, tables.ep_size, 2), FALLBACK_RATIO,
-                    dtype=torch.float32, device=flat.device,
-                ).view(-1)
+                o_weight = bufs["ow"]
+                o_weight.fill_(FALLBACK_RATIO)
                 view_ratio = torch.where(view.flip, 1.0 - ratio_edges, ratio_edges)
                 o_weight[map_view.ow_idx] = view_ratio
                 mapped_fake = torch.ops.lplb_npu.map_idx(
