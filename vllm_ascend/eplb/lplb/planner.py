@@ -144,6 +144,9 @@ class LplbPlanner:
         self._pipe_fresh: set[int] = set()  # 本合格步已写 count 的层
         self._pipe_last_layer: int = -1
         self._pipe_ep_group = None
+        # flush 批量预置（1119 v3：堆叠 slot_mat / wk 索引 / ratio 索引），
+        # 表重建时置 None 重建
+        self._pipe_prep: dict | None = None
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
         # solve 内核精化起点（1=每步精化，5=仅末步精化省 ~40% solve 耗时）；
@@ -446,6 +449,7 @@ class LplbPlanner:
         self._gate_layer_cache.pop(layer_id, None)
         self._pipe_valid.discard(layer_id)
         self._pipe_ratio_edges.pop(layer_id, None)
+        self._pipe_prep = None  # 视图/表已变，flush 批量预置整体重建
         if view is not None:
             self.npu_views[layer_id] = view
         else:
@@ -627,6 +631,54 @@ class LplbPlanner:
         self._pipe_buf = torch.zeros(n_layers, max_log, dtype=torch.int32, device=device)
         self._pipe_ar = torch.zeros_like(self._pipe_buf)
 
+    def _pipe_build_prep(self, device: torch.device) -> dict | None:
+        """v3 flush 批量预置（表重建后首次 flush 重建，分钟级频率）：
+
+        - slot_stack：全部层 slot_mat 堆叠 [L, P, N]，slot 度量的批判定用；
+          层间形状不齐或缺席 → 整段缺省，回退逐层 _skew_value。
+        - wk/probs/src/scale/flat/ridx/flipb：视图层 solve 输入填充与输出提取
+          的堆叠索引；无内核视图（_wk_buffer 未分配）→ 缺省，回退逐层 _solve_npu。
+        padding 全部落 0 / 指向尾列垃圾位（内核只读 [:n_log] 前缀），
+        多次写同址值恒 0，无写序歧义。"""
+        prep: dict = {}
+        layers = sorted(self.tables)
+        if self.skew_metric == "slot" and layers:
+            mats = [self.tables[L].slot_mat for L in layers]
+            if all(m.shape == mats[0].shape for m in mats):
+                prep["slot_stack"] = torch.stack([m.float() for m in mats])
+                prep["flag_pos"] = {L: i for i, L in enumerate(layers)}
+        vlayers = [L for L in layers if L in self.npu_views]
+        if vlayers and self._wk_buffer is not None:
+            try:
+                views = [self.npu_views[L] for L in vlayers]
+                m_max = max(v.wk_idx.numel() for v in views)
+                e_max = max(v.ratio_idx.numel() for v in views)
+                n_log = max(_KERNEL_GEOMETRY[v.r2o.shape[0]]["n_logical"] for v in views)
+                probs_row = max(v.r2o.numel() for v in views)  # G*dup
+                wk_row = n_log + 1  # 尾列垃圾位
+                n = len(vlayers)
+                prep["solve_rows"] = torch.tensor(vlayers, dtype=torch.int64, device=device)
+                prep["src"] = torch.zeros(n, m_max, dtype=torch.int64, device=device)
+                prep["scale"] = torch.zeros(n, m_max, dtype=torch.float32, device=device)
+                prep["flat"] = torch.full((n, m_max), wk_row - 1, dtype=torch.int64, device=device)
+                prep["ridx"] = torch.zeros(n, e_max, dtype=torch.int64, device=device)
+                prep["flipb"] = torch.zeros(n, e_max, dtype=torch.bool, device=device)
+                prep["wk"] = torch.zeros(n, wk_row, dtype=torch.int32, device=device)
+                prep["probs"] = torch.zeros(n, probs_row, dtype=torch.float32, device=device)
+                for i, v in enumerate(views):
+                    m, e = v.wk_idx.numel(), v.ratio_idx.numel()
+                    prep["src"][i, :m] = v.wk_src
+                    prep["scale"][i, :m] = v.wk_scale
+                    prep["flat"][i, :m] = v.wk_idx + i * wk_row
+                    prep["ridx"][i, :e] = v.ratio_idx + i * probs_row
+                    prep["flipb"][i, :e] = v.flip
+                prep["solve_pos"] = {L: i for i, L in enumerate(vlayers)}
+            except Exception:
+                for k in ("solve_rows", "src", "scale", "flat", "ridx", "flipb",
+                          "wk", "probs", "solve_pos"):
+                    prep.pop(k, None)
+        return prep or None
+
     def _pipe_flush(self) -> None:
         """处理挂起 buffer：1 次合并 AR → 设备侧判定 → 全量 solve，零 host 同步。
 
@@ -640,6 +692,15 @@ class LplbPlanner:
         - host 的 G-skip/激活位从上一次 flush 的旧 flag 读（旧张量早已算完，
           读取零等待）——跳过决策滞后两步（与既有一步滞后同类）。
         层集合跨 rank 一致（①− 状态 rank 一致），AR 参与逐 bit 对齐。
+
+        1119 v3（F3r1 trace 定位）：v2 零同步，但步尾仍是 26 层 × ~13 次 host
+        dispatch（判定 5 + wk 填充 5 + 内核 1 + 提取 3）。正常 host 相位被
+        enqueue 预跑余量吸收；慢 host 相位下余量耗尽 → 步尾 5-20ms 设备空隙
+        + 逐层 1-2ms 微隙（r1 live 空闲 +432ms 的两族成分）。v3 批化：判定 /
+        solve 预备 / 比例提取跨层堆叠成单次 dispatch（内核调用受 numel=256
+        契约限制仍逐层），~340 → ~60 次/步。几何不齐 / debug / 异常自动回退
+        v2 逐层路径；批判定与逐层判定同为 (tables, w) 的确定性函数，跨 rank
+        逐位一致性不变。
         """
         # 先收割上一轮的设备 flag（零等待）→ 更新 host 侧状态
         self._pipe_harvest_flags()
@@ -654,29 +715,78 @@ class LplbPlanner:
         if pg is not None:
             dist.all_reduce(w, group=pg)
         w2d = w.view_as(self._pipe_buf)
+        if self._pipe_prep is None:
+            self._pipe_prep = self._pipe_build_prep(w2d.device)
+        prep = self._pipe_prep or {}
+        wf = w2d.float()
+
+        # 批量判定（slot 度量）：堆叠 slot_mat 一次 bmm 出全部层 flag
+        flags_b = None
+        if "slot_stack" in prep and self.skew_threshold > 0:
+            loads = torch.bmm(prep["slot_stack"], wf.unsqueeze(2)).squeeze(2)
+            flags_b = (loads.max(dim=1).values
+                       / loads.mean(dim=1).clamp(min=1.0)) >= self.skew_threshold
+
+        # 批量 wk 填充：gather×mul×to + 平铺索引写（padding 写垃圾位 0）
+        wk2d = prep.get("wk")
+        if wk2d is not None:
+            wk2d.zero_()
+            vals = (wf.index_select(0, prep["solve_rows"]).gather(1, prep["src"])
+                    * prep["scale"]).to(torch.int32)
+            wk2d.view(-1)[prep["flat"].view(-1)] = vals.view(-1)
+
+        # solve：内核逐层（numel=256 契约），wk 已批量就位；异常层就地回退 v2 路径
+        sp = prep.get("solve_pos", {})
+        fallback_done: set[int] = set()
         for L in layers:
             t = self.tables[L]
-            w_l = w2d[L, : t.n_logical]
             # 判定 flag：设备侧 0 维 bool（threshold=0 时恒真，与老路径一致）
             if self.skew_threshold > 0:
-                flag = self._skew_value(t, w_l) >= self.skew_threshold
+                if flags_b is not None:
+                    flag = flags_b[prep["flag_pos"][L]]
+                else:
+                    flag = self._skew_value(t, w2d[L, : t.n_logical]) >= self.skew_threshold
             else:
                 flag = None
-            # solve 无条件入队（map 时按 flag 设备侧选用）
             view = self.npu_views.get(L)
-            try:
-                if view is not None:
-                    ratio_edges = self._solve_npu(view, w_l)
-                else:
-                    ratio_edges = self._solve(t, w_l.float())
-            except Exception:
-                self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
-                ratio_edges = self._solve(t, w_l.float())
-            self._pipe_ratio_edges[L] = ratio_edges
+            batched = view is not None and wk2d is not None and not self.debug and L in sp
+            if batched:
+                try:
+                    g = view.r2o.shape[0]
+                    n_log = _KERNEL_GEOMETRY[g]["n_logical"]
+                    probs, _ = torch.ops.lplb_npu.solve(
+                        wk2d[sp[L], :n_log].view(1, g, n_log // g),
+                        view.r2o, view.phy2log, self._npu_avail, *self._solve_extra)
+                    prep["probs"][sp[L], : probs.numel()].copy_(probs.reshape(-1))
+                    self._npu_solve_calls += 1
+                except Exception:
+                    self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
+                    batched = False
+            if not batched:
+                try:
+                    if view is not None:
+                        ratio_edges = self._solve_npu(view, w2d[L, : t.n_logical])
+                    else:
+                        ratio_edges = self._solve(t, wf[L, : t.n_logical])
+                except Exception:
+                    self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
+                    ratio_edges = self._solve(t, wf[L, : t.n_logical])
+                fallback_done.add(L)
+                self._pipe_ratio_edges[L] = ratio_edges
             self._pipe_flags_dev[L] = flag
             self._pipe_valid.add(L)
-        for L in layers:
-            self._pipe_buf[L].zero_()
+
+        # 批量比例提取（view 层一次 gather + where；回退层已就地写）
+        if wk2d is not None:
+            p = prep["probs"].view(-1)[prep["ridx"].view(-1)]
+            r_all = torch.where(prep["flipb"], 1.0 - p, p).view(len(sp), -1)
+            for L in layers:
+                if L in fallback_done or L not in sp:
+                    continue
+                self._pipe_ratio_edges[L] = r_all[sp[L], : self.tables[L].n_edges]
+
+        # 整缓冲单次清零（未参与层行本为 0，全量清等价；26 次 → 1 次）
+        self._pipe_buf.zero_()
 
     def _pipe_harvest_flags(self) -> None:
         """读取上一轮 flush 的设备 flag（值早已算完，tolist 即回）→ 更新
