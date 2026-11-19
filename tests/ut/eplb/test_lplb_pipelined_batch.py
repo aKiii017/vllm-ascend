@@ -127,3 +127,61 @@ class TestPipelinedBatchFlush(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBatchHelpers(unittest.TestCase):
+    """批化 helper 的堆叠/补齐算术（1119 v3 首上卡事故回归：提取处 1D/2D
+    where 形状错，CPU UT 无内核未覆盖 → 本测试直测 helper，不依赖内核）。"""
+
+    def _planner_with_fake_views(self, views):
+        p = _make_planner(0.0)
+        p._wk_buffer = torch.zeros(512, dtype=torch.int32)  # 手动开启内核档缓冲
+        p._npu_avail = torch.zeros(1, dtype=torch.int32)
+        p._solve_extra = ()
+        p.npu_views = dict(views)
+        return p
+
+    def test_batch_helpers_shapes_and_values(self):
+        from vllm_ascend.eplb.lplb.npu_solve import NpuSolveView
+
+        def fake_view(e, m):
+            return NpuSolveView(
+                dup=2,
+                r2o=torch.arange(16, dtype=torch.int32).reshape(8, 2) % 8,
+                phy2log=torch.zeros(8 * 34, dtype=torch.int32),
+                ratio_idx=torch.arange(e, dtype=torch.int64),
+                flip=torch.tensor([k % 2 == 0 for k in range(e)]),
+                edge_o=torch.zeros(e, dtype=torch.int64),
+                edge_c=torch.zeros(e, dtype=torch.int64),
+                edge_color=torch.zeros(e, dtype=torch.int64),
+                wk_idx=torch.arange(m, dtype=torch.int64),
+                wk_src=torch.arange(m, dtype=torch.int64) % 8,
+                wk_scale=torch.ones(m, dtype=torch.float32),
+            )
+
+        # 两层 E/M 故意不齐（e=3/m=5 vs e=5/m=3）→ 覆盖 padding 路径
+        p = self._planner_with_fake_views({0: fake_view(3, 5), 1: fake_view(5, 3)})
+        prep = p._pipe_build_prep(torch.device("cpu"))
+        self.assertIsNotNone(prep)
+        self.assertIn("wk", prep)
+
+        # wk 填充：层 0 取 wf[0][:5]，层 1 取 wf[1][:3]，垃圾列恒 0
+        wf = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+        LplbPlanner._pipe_batch_fill_wk(wf, prep)
+        wk_row = prep["wk"]
+        self.assertEqual(wk_row[0, :5].tolist(), [0, 1, 2, 3, 4])
+        self.assertEqual(wk_row[1, :3].tolist(), [8, 9, 10])
+        n_log = wk_row.shape[1] - 1
+        self.assertEqual(int(wk_row[:, n_log].sum()), 0)  # 垃圾列未被污染
+        self.assertEqual(int(wk_row[0, 5:].sum()), 0)     # 层 0 padding 位为 0
+
+        # 提取：probs[i, j] = i*100 + j，逐边期望 = flip ? 1-p : p（独立重算）
+        prep["probs"] = torch.tensor(
+            [[float(i * 100 + j) for j in range(prep["probs"].shape[1])] for i in range(2)])
+        r = LplbPlanner._pipe_batch_extract(prep)
+        self.assertEqual(r.shape, prep["flipb"].shape)  # 事故点：必须是 [n, e_max] 二维
+        for i, e in enumerate((3, 5)):
+            for k in range(e):
+                pv = i * 100.0 + k
+                want = (1.0 - pv) if k % 2 == 0 else pv
+                self.assertAlmostEqual(float(r[i, k]), want, places=5)

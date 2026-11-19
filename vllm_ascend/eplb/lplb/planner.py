@@ -147,6 +147,10 @@ class LplbPlanner:
         # flush 批量预置（1119 v3：堆叠 slot_mat / wk 索引 / ratio 索引），
         # 表重建时置 None 重建
         self._pipe_prep: dict | None = None
+        # 批化路径健康位：任一批化算子异常 → 本次起永久回退 v2 逐层（表重建时
+        # 重置）。1119 v3 首上卡教训：提取处 reshape 遗漏（1D vs 2D where），
+        # CPU UT 无内核不可达该路径 → 除修复外加本保险 + 形状单测
+        self._pipe_batch_ok: bool = True
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
         # solve 内核精化起点（1=每步精化，5=仅末步精化省 ~40% solve 耗时）；
@@ -450,6 +454,7 @@ class LplbPlanner:
         self._pipe_valid.discard(layer_id)
         self._pipe_ratio_edges.pop(layer_id, None)
         self._pipe_prep = None  # 视图/表已变，flush 批量预置整体重建
+        self._pipe_batch_ok = True  # 新放置给批化路径一次新机会（失败即回退 v2）
         if view is not None:
             self.npu_views[layer_id] = view
         else:
@@ -679,6 +684,24 @@ class LplbPlanner:
                     prep.pop(k, None)
         return prep or None
 
+    @staticmethod
+    def _pipe_batch_fill_wk(wf: torch.Tensor, prep: dict) -> None:
+        """wf（AR 结果 float 化）→ 堆叠 wk 行：gather×mul×to + 平铺索引写。
+        padding 项 scale=0 → 写垃圾列 0，内核只读各行 [:n_log] 前缀。"""
+        prep["wk"].zero_()
+        vals = (wf.index_select(0, prep["solve_rows"]).gather(1, prep["src"])
+                * prep["scale"]).to(torch.int32)
+        prep["wk"].view(-1)[prep["flat"].view(-1)] = vals.view(-1)
+
+    @staticmethod
+    def _pipe_batch_extract(prep: dict) -> torch.Tensor:
+        """probs 堆叠缓冲 → 逐层原件比例 [n, e_max]（gather + where 各一次）。
+
+        注意 p 必须先 view_as(flipb) 回二维再 where（1119 v3 首上卡事故：
+        1D [n*e] 对 2D [n,e] 广播失败，CPU UT 无内核未覆盖此路径）。"""
+        p = prep["probs"].view(-1)[prep["ridx"].view(-1)].view_as(prep["flipb"])
+        return torch.where(prep["flipb"], 1.0 - p, p)
+
     def _pipe_flush(self) -> None:
         """处理挂起 buffer：1 次合并 AR → 设备侧判定 → 全量 solve，零 host 同步。
 
@@ -722,18 +745,24 @@ class LplbPlanner:
 
         # 批量判定（slot 度量）：堆叠 slot_mat 一次 bmm 出全部层 flag
         flags_b = None
-        if "slot_stack" in prep and self.skew_threshold > 0:
-            loads = torch.bmm(prep["slot_stack"], wf.unsqueeze(2)).squeeze(2)
-            flags_b = (loads.max(dim=1).values
-                       / loads.mean(dim=1).clamp(min=1.0)) >= self.skew_threshold
+        if self._pipe_batch_ok and "slot_stack" in prep and self.skew_threshold > 0:
+            try:
+                loads = torch.bmm(prep["slot_stack"], wf.unsqueeze(2)).squeeze(2)
+                flags_b = (loads.max(dim=1).values
+                           / loads.mean(dim=1).clamp(min=1.0)) >= self.skew_threshold
+            except Exception:
+                self._pipe_batch_ok = False
+                self.gate_reject["npu_batch_error"] = self.gate_reject.get("npu_batch_error", 0) + 1
 
-        # 批量 wk 填充：gather×mul×to + 平铺索引写（padding 写垃圾位 0）
-        wk2d = prep.get("wk")
+        # 批量 wk 填充（失败 → 本表周期内永久回退 v2，本轮逐层 _solve_npu）
+        wk2d = prep.get("wk") if self._pipe_batch_ok else None
         if wk2d is not None:
-            wk2d.zero_()
-            vals = (wf.index_select(0, prep["solve_rows"]).gather(1, prep["src"])
-                    * prep["scale"]).to(torch.int32)
-            wk2d.view(-1)[prep["flat"].view(-1)] = vals.view(-1)
+            try:
+                self._pipe_batch_fill_wk(wf, prep)
+            except Exception:
+                self._pipe_batch_ok = False
+                self.gate_reject["npu_batch_error"] = self.gate_reject.get("npu_batch_error", 0) + 1
+                wk2d = None
 
         # solve：内核逐层（numel=256 契约），wk 已批量就位；异常层就地回退 v2 路径
         sp = prep.get("solve_pos", {})
@@ -761,6 +790,7 @@ class LplbPlanner:
                     self._npu_solve_calls += 1
                 except Exception:
                     self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
+                    self._pipe_batch_ok = False  # 布局/契约类错误会逐次复现 → 回退
                     batched = False
             if not batched:
                 try:
@@ -776,14 +806,30 @@ class LplbPlanner:
             self._pipe_flags_dev[L] = flag
             self._pipe_valid.add(L)
 
-        # 批量比例提取（view 层一次 gather + where；回退层已就地写）
+        # 批量比例提取（view 层一次 gather + where；失败 → 就地逐层 _solve_npu
+        # 重算并永久回退，绝不带着未定义 ratio 往下走）
+        r_all = None
         if wk2d is not None:
-            p = prep["probs"].view(-1)[prep["ridx"].view(-1)]
-            r_all = torch.where(prep["flipb"], 1.0 - p, p).view(len(sp), -1)
+            try:
+                r_all = self._pipe_batch_extract(prep)
+            except Exception:
+                self._pipe_batch_ok = False
+                self.gate_reject["npu_batch_error"] = self.gate_reject.get("npu_batch_error", 0) + 1
+        if r_all is not None:
             for L in layers:
                 if L in fallback_done or L not in sp:
                     continue
                 self._pipe_ratio_edges[L] = r_all[sp[L], : self.tables[L].n_edges]
+        else:
+            for L in layers:
+                if L in fallback_done or L not in sp:
+                    continue
+                t = self.tables[L]
+                try:
+                    self._pipe_ratio_edges[L] = self._solve_npu(
+                        self.npu_views[L], w2d[L, : t.n_logical])
+                except Exception:
+                    self._pipe_ratio_edges[L] = self._solve(t, wf[L, : t.n_logical])
 
         # 整缓冲单次清零（未参与层行本为 0，全量清等价；26 次 → 1 次）
         self._pipe_buf.zero_()
