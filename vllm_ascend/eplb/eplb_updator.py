@@ -134,10 +134,45 @@ class EplbUpdator:
         self.reqs = []
         self.eplb_loader.asyn_expert_weight_transfer(self.reqs)
 
+    def _sync_update_window_start(self) -> None:
+        """1119 竞态修复：换表窗口起点的集合共识。
+
+        背景（fa1-3 挂死 RCA，diag5-8 四因素矩阵）：update_info 经每 rank
+        队列下发，且热度收集期计数器按 eplb_heat_collection_status 条件推进
+        ——两 rank 的换表窗口可错位若干步。窗口内"逐层换表"造成混合表状态
+        跨 rank 不一致 → LPLB 判定（表的纯函数）翻转分歧 → G-skip 缓存分叉
+        → count-AR 参与不齐挂死（HCCL EI0006）。
+
+        修复：消费 update_info 后在 EPLB 组上做一次 1 元素 all_reduce——集合
+        通信本身即同步器，各 rank 同时离开；随后将 cur_iterations 统一重置到
+        换表窗口前一拍，窗口内逐层应用由本地确定性计数驱动（窗口期计数器
+        无条件推进，见 update_iteration），跨 rank 逐步对齐。判定函数的输入
+        在任何步上都只剩"全旧"或"全对齐混合"，不再出现 rank 间差异。
+
+        每 EPLB 周期一次、µs 级。AR 同时捎带层数做交叉校验（世界和不等即
+        IPC 错位，显式报错而非静默分歧）。"""
+        n = len(self.update_info_all)
+        flag = torch.tensor([n], dtype=torch.int64, device=self.device)
+        pg = getattr(self.comm_group, "device_group", self.comm_group)
+        dist.all_reduce(flag, group=pg)
+        world = getattr(pg, "world_size", None)
+        if world is not None and int(flag.item()) != int(world) * n:
+            logger.error(
+                "[eplb/updator] update window mismatch across ranks: sum=%s expected=%s "
+                "(IPC 错位，检查 worker pack 与 rank 队列)",
+                int(flag.item()), int(world) * n,
+            )
+        # 窗口起点归一（消除热度期计数漂移；保持语义：本拍 forward_before
+        # 不启动传输，下一拍（heat+algo）开始第 0 层）
+        self.cur_iterations = int(
+            self.expert_heat_collection_interval + self.algorithm_execution_interval - 1
+        )
+
     def forward_before(self):
         # Batch after eplb process being triggered, get update info provided by eplb process
         if self.get_update_info_flag():
             self.update_info_all = self.eplb_process.block_update_q.get()
+            self._sync_update_window_start()
         if self.update_expert_weight_flag():
             with record_function_or_nullcontext("EPLB generate p2p task"):
                 self._start_weight_update(self.update_info_all.pop(0))
