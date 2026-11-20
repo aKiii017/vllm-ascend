@@ -69,6 +69,12 @@ class EplbUpdator:
         self.update_info_all = []
 
         self.cur_iterations: torch.int64 = 0
+        # 绝对步号（每次 forward_before 无条件 +1）：换表窗口的对齐基准。
+        # cur_iterations 受热度期条件推进允许跨 rank 错位，不能作步号用
+        # （1120 acc1 教训：按本地窗口序号对齐只同步了实时、没同步步号，
+        # 混合表状态仍可 rank 间相异 → 跨 rank all_gather 数据损坏 1EB）
+        self.abs_step: int = 0
+        self.window_start_abs: int | None = None
 
         self.algorithm_execution_interval: torch.int64 = self.eplb_config.algorithm_execution_interval
 
@@ -134,46 +140,57 @@ class EplbUpdator:
         self.reqs = []
         self.eplb_loader.asyn_expert_weight_transfer(self.reqs)
 
+    def _weight_window_active(self) -> bool:
+        """换表窗口按绝对步号判定：所有 rank 在同一绝对步开窗/关窗。"""
+        return (
+            self.window_start_abs is not None
+            and self.window_start_abs <= self.abs_step
+            < self.window_start_abs + self.num_moe_layers
+        )
+
     def _sync_update_window_start(self) -> None:
-        """1119 竞态修复：换表窗口起点的集合共识。
+        """换表窗口起点的集合共识 + 绝对步号对齐（v2，1120 acc1 教训）。
 
         背景（fa1-3 挂死 RCA，diag5-8 四因素矩阵）：update_info 经每 rank
         队列下发，且热度收集期计数器按 eplb_heat_collection_status 条件推进
-        ——两 rank 的换表窗口可错位若干步。窗口内"逐层换表"造成混合表状态
-        跨 rank 不一致 → LPLB 判定（表的纯函数）翻转分歧 → G-skip 缓存分叉
-        → count-AR 参与不齐挂死（HCCL EI0006）。
+        ——两 rank 的换表窗口可错位。窗口内"逐层换表"造成混合表状态跨 rank
+        不一致 → 下游读到 rank 间相异的表状态：LPLB 判定分歧 → count-AR
+        参与不齐挂死（EI0006，修复前 fa1-3）；或 MoE token 计数 all_gather
+        数据损坏 → repeat_interleave 垃圾计数 → 1EB OOM（v1 修复只同步了
+        实时没同步步号，acc1 实测）。
 
-        修复：消费 update_info 后在 EPLB 组上做一次 1 元素 all_reduce——集合
-        通信本身即同步器，各 rank 同时离开；随后将 cur_iterations 统一重置到
-        换表窗口前一拍，窗口内逐层应用由本地确定性计数驱动（窗口期计数器
-        无条件推进，见 update_iteration），跨 rank 逐步对齐。判定函数的输入
-        在任何步上都只剩"全旧"或"全对齐混合"，不再出现 rank 间差异。
-
-        每 EPLB 周期一次、µs 级。AR 同时捎带层数做交叉校验（世界和不等即
-        IPC 错位，显式报错而非静默分歧）。"""
+        v2 修复：消费 update_info 后在 EPLB 组上做两次 µs 级 all_reduce——
+        ①层数 SUM 交叉校验；②各 rank"下一绝对步号"取 MAX 作为全员统一的
+        window_start_abs。窗口内逐层应用改由无条件推进的 abs_step 判定
+        （_weight_window_active）：所有 rank 同一绝对步开窗/关窗，任一步上
+        表状态要么全旧、要么全员同批混合，rank 间差异不可能出现。"""
         n = len(self.update_info_all)
-        flag = torch.tensor([n], dtype=torch.int64, device=self.device)
         pg = getattr(self.comm_group, "device_group", self.comm_group)
-        dist.all_reduce(flag, group=pg)
+        chk = torch.tensor([n], dtype=torch.int64, device=self.device)
+        dist.all_reduce(chk, group=pg)
         world = getattr(pg, "world_size", None)
-        if world is not None and int(flag.item()) != int(world) * n:
+        if world is not None and int(chk.item()) != int(world) * n:
             logger.error(
                 "[eplb/updator] update window mismatch across ranks: sum=%s expected=%s "
                 "(IPC 错位，检查 worker pack 与 rank 队列)",
-                int(flag.item()), int(world) * n,
+                int(chk.item()), int(world) * n,
             )
-        # 窗口起点归一（消除热度期计数漂移；保持语义：本拍 forward_before
-        # 不启动传输，下一拍（heat+algo）开始第 0 层）
+        start = torch.tensor([self.abs_step + 1], dtype=torch.int64, device=self.device)
+        dist.all_reduce(start, op=dist.ReduceOp.MAX, group=pg)
+        self.window_start_abs = int(start.item())
+        # 本地窗口序号归一（供周期节奏/日志；步号对齐以 window_start_abs 为准）
         self.cur_iterations = int(
             self.expert_heat_collection_interval + self.algorithm_execution_interval - 1
         )
 
     def forward_before(self):
+        # 绝对步号无条件推进（换表窗口的对齐基准，不受热度期条件推进影响）
+        self.abs_step += 1
         # Batch after eplb process being triggered, get update info provided by eplb process
         if self.get_update_info_flag():
             self.update_info_all = self.eplb_process.block_update_q.get()
             self._sync_update_window_start()
-        if self.update_expert_weight_flag():
+        if self._weight_window_active():
             with record_function_or_nullcontext("EPLB generate p2p task"):
                 self._start_weight_update(self.update_info_all.pop(0))
 
@@ -188,7 +205,7 @@ class EplbUpdator:
         # 放置从不真正应用（导出的 map 只是 worker 侧纸面放置——1112 至今
         # 所有"重放置"均未落地，LPLB 视图停留初始放置的根因）。record path
         # 只控制周期性导出（update_iteration），不应禁用在线更新。
-        if self.update_expert_weight_flag():
+        if self._weight_window_active():
             self.eplb_loader.update_expert_map_and_weight(self.reqs)
 
         # One circle of eplb update includes expert_heat_collection_interval + algorithm_execution_interval
