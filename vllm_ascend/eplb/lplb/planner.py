@@ -105,30 +105,12 @@ class LplbPlanner:
         # f60b547bb/04e51c86d/6c0e12d06，回退时一并摘除）。
         self.count_calls: int = 0  # count 实际执行次数（metrics 暴露）
         self._last_stat_log = 0.0  # 上次汇总日志的 monotonic 时刻
-        # 步级流水模式（1118 §28 修复②，env 默认关）：count 写合并 buffer、map 用
-        # 上一步 ratio、下一步首层一次合并 AR（26 次 → 1 次）+ solve 异步入队。
-        # 仅 need_all_reduce 路径生效；
-        # 语义变化 = ratio 滞后一个合格步（热度相关性强，可接受，见 §36 设计）
-        self.pipelined: bool = os.environ.get("LPLB_ASCEND_PIPELINED", "0") == "1"
-        self._pipe_buf: torch.Tensor | None = None  # [n_layers, max_n_logical] int32
-        self._pipe_ar: torch.Tensor | None = None   # 同尺寸 AR 缓冲
-        self._pipe_ratio_edges: dict[int, torch.Tensor] = {}  # 上一步 solve 结果
-        self._pipe_valid: set[int] = set()  # ratio 可用（首步 flush 后）的层
-        self._pipe_fresh: set[int] = set()  # 本合格步已写 count 的层
-        self._pipe_last_layer: int = -1
-        self._pipe_ep_group = None
-        # flush 批量预置（1119 v3：堆叠 wk 索引 / ratio 索引），
-        # 表重建时置 None 重建
-        self._pipe_prep: dict | None = None
-        # 批化路径健康位：任一批化算子异常 → 本次起永久回退 v2 逐层（表重建时
-        # 重置）。1119 v3 首上卡教训：提取处 reshape 遗漏（1D vs 2D where），
-        # CPU UT 无内核不可达该路径 → 除修复外加本保险 + 形状单测
-        self._pipe_batch_ok: bool = True
-        # v4 持久缓冲（1119 v3 trace 定位：Cast→[~14ms]→Fill 分配停等，慢相位
-        # 下阻塞式分配抽干设备队列）。count 的 gather/hist 与 map 段的
-        # zeros/full/ones 全部改预分配复用，消除 Fill 类分配位点；随表重建失效
+        # 2026-11-21：步级流水（count 写 buffer / 步边界 flush / 滞后 ratio，
+        # b5f75cb63 家族）随门控回退一并移除——redirect 恒为每层同步
+        # count→AR→solve→map（见 657038126 及本次提交）。
+        # v4 持久 map 缓冲保留（1119 v3 trace 定位：Cast→[~14ms]→Fill 分配停等，
+        # 慢相位下阻塞式分配抽干设备队列）——map 段 zeros/full 改预分配复用
         self._map_bufs: dict[int, dict] = {}
-        self._hist_tmp: torch.Tensor | None = None
         # NPU 内核 solve 路径（npu_solve.py 逻辑置换适配器；默认关，验证后开）
         self.use_npu_solve: bool = bool(getattr(eplb_config, "lplb_use_npu_solve", False))
         # solve 内核精化起点（1=每步精化，5=仅末步精化省 ~40% solve 耗时）；
@@ -426,11 +408,6 @@ class LplbPlanner:
             if map_view is not None:
                 map_view = map_view.to_device(self.device)
         self.tables[layer_id] = tables
-        # 放置已变 → 步级流水的上一步 ratio 随旧表作废（防新放置配旧比例）
-        self._pipe_valid.discard(layer_id)
-        self._pipe_ratio_edges.pop(layer_id, None)
-        self._pipe_prep = None  # 视图/表已变，flush 批量预置整体重建
-        self._pipe_batch_ok = True  # 新放置给批化路径一次新机会（失败即回退 v2）
         self._map_bufs.pop(layer_id, None)  # v4：边数/形状随新表变，持久缓冲重建
         if view is not None:
             self.npu_views[layer_id] = view
@@ -489,10 +466,6 @@ class LplbPlanner:
         # 静态表模式：分流比例来自重建时预解的 ratio_static（周期热度），
         # map 只需本地计数——跳过热度 AR（静态比例与逐步热度无关）
         use_static = self._static_active() and tables.ratio_static is not None
-        # 步级流水（§28 修复②）：MC2/AllToAll 路径改走合并 AR + 上一步 ratio
-        if self.pipelined and not use_static and need_all_reduce:
-            return self._redirect_pipelined(
-                layer_id, topk_ids, flat, tables, ep_group, view, map_view)
         fake_flat: torch.Tensor | None = None
         matrix: torch.Tensor | None = None
         if map_view is not None:
@@ -542,238 +515,6 @@ class LplbPlanner:
 
         if self.debug:
             self._log_call(layer_id, topk_ids, tables, ratio, hist, out, t0, t1, t2, t3)
-        return out.reshape(topk_ids.shape).to(topk_ids.dtype)
-
-    # ---------------- 步级流水（§28 修复②，LPLB_ASCEND_PIPELINED=1） ----------------
-
-    def _ensure_pipe_buffers(self, device: torch.device) -> None:
-        """合并 count buffer / AR buffer 懒分配（首次流水调用时）。"""
-        if self._pipe_buf is not None:
-            return
-        n_layers = max(self.tables) + 1
-        max_log = max(t.n_logical for t in self.tables.values())
-        self._pipe_buf = torch.zeros(n_layers, max_log, dtype=torch.int32, device=device)
-        self._pipe_ar = torch.zeros_like(self._pipe_buf)
-
-    def _pipe_build_prep(self, device: torch.device) -> dict | None:
-        """v3 flush 批量预置（表重建后首次 flush 重建，分钟级频率）：
-
-        - wk/probs/src/scale/flat/ridx/flipb：视图层 solve 输入填充与输出提取
-          的堆叠索引；无内核视图（_wk_buffer 未分配）→ 缺省，回退逐层 _solve_npu。
-        padding 全部落 0 / 指向尾列垃圾位（内核只读 [:n_log] 前缀），
-        多次写同址值恒 0，无写序歧义。"""
-        prep: dict = {}
-        layers = sorted(self.tables)
-        vlayers = [L for L in layers if L in self.npu_views]
-        if vlayers and self._wk_buffer is not None:
-            try:
-                views = [self.npu_views[L] for L in vlayers]
-                m_max = max(v.wk_idx.numel() for v in views)
-                e_max = max(v.ratio_idx.numel() for v in views)
-                n_log = max(_KERNEL_GEOMETRY[v.r2o.shape[0]]["n_logical"] for v in views)
-                probs_row = max(v.r2o.numel() for v in views)  # G*dup
-                wk_row = n_log + 1  # 尾列垃圾位
-                n = len(vlayers)
-                prep["solve_rows"] = torch.tensor(vlayers, dtype=torch.int64, device=device)
-                prep["src"] = torch.zeros(n, m_max, dtype=torch.int64, device=device)
-                prep["scale"] = torch.zeros(n, m_max, dtype=torch.float32, device=device)
-                prep["flat"] = torch.full((n, m_max), wk_row - 1, dtype=torch.int64, device=device)
-                prep["ridx"] = torch.zeros(n, e_max, dtype=torch.int64, device=device)
-                prep["flipb"] = torch.zeros(n, e_max, dtype=torch.bool, device=device)
-                prep["wk"] = torch.zeros(n, wk_row, dtype=torch.int32, device=device)
-                prep["probs"] = torch.zeros(n, probs_row, dtype=torch.float32, device=device)
-                for i, v in enumerate(views):
-                    m, e = v.wk_idx.numel(), v.ratio_idx.numel()
-                    prep["src"][i, :m] = v.wk_src
-                    prep["scale"][i, :m] = v.wk_scale
-                    prep["flat"][i, :m] = v.wk_idx + i * wk_row
-                    prep["ridx"][i, :e] = v.ratio_idx + i * probs_row
-                    prep["flipb"][i, :e] = v.flip
-                prep["solve_pos"] = {L: i for i, L in enumerate(vlayers)}
-            except Exception:
-                for k in ("solve_rows", "src", "scale", "flat", "ridx", "flipb",
-                          "wk", "probs", "solve_pos"):
-                    prep.pop(k, None)
-        return prep or None
-
-    @staticmethod
-    def _pipe_batch_fill_wk(wf: torch.Tensor, prep: dict) -> None:
-        """wf（AR 结果 float 化）→ 堆叠 wk 行：gather×mul×to + 平铺索引写。
-        padding 项 scale=0 → 写垃圾列 0，内核只读各行 [:n_log] 前缀。"""
-        prep["wk"].zero_()
-        vals = (wf.index_select(0, prep["solve_rows"]).gather(1, prep["src"])
-                * prep["scale"]).to(torch.int32)
-        prep["wk"].view(-1)[prep["flat"].view(-1)] = vals.view(-1)
-
-    @staticmethod
-    def _pipe_batch_extract(prep: dict) -> torch.Tensor:
-        """probs 堆叠缓冲 → 逐层原件比例 [n, e_max]（gather + where 各一次）。
-
-        注意 p 必须先 view_as(flipb) 回二维再 where（1119 v3 首上卡事故：
-        1D [n*e] 对 2D [n,e] 广播失败，CPU UT 无内核未覆盖此路径）。"""
-        p = prep["probs"].view(-1)[prep["ridx"].view(-1)].view_as(prep["flipb"])
-        return torch.where(prep["flipb"], 1.0 - p, p)
-
-    def _pipe_flush(self) -> None:
-        """处理挂起 buffer：1 次合并 AR → 全量 solve，零 host 同步。
-
-        1118 v2（F 窗 trace 定位）：v1 的 tolist 同步在步首造成 1-2ms host 阻塞，
-        各 rank 时长不一 → 步首失步脉冲 → 模型自身 1155 次 AR 的 p50 从 390µs
-        涨到 996µs（+700ms/窗，摊入 TTFT 即 +4.4% 残留）。v2 去同步化：
-        - solve 对全部到期层无条件入队（~3 层 × 114µs，浪费可忽略）；
-        层集合跨 rank 一致，AR 参与逐 bit 对齐。
-
-        1119 v3（F3r1 trace 定位）：v2 零同步，但步尾仍是 26 层 × ~13 次 host
-        dispatch（wk 填充 5 + 内核 1 + 提取 3 等）。正常 host 相位被
-        enqueue 预跑余量吸收；慢 host 相位下余量耗尽 → 步尾 5-20ms 设备空隙
-        + 逐层 1-2ms 微隙（r1 live 空闲 +432ms 的两族成分）。v3 批化：
-        solve 预备 / 比例提取跨层堆叠成单次 dispatch（内核调用受 numel=256
-        契约限制仍逐层），~340 → ~60 次/步。几何不齐 / debug / 异常自动回退
-        v2 逐层路径。2026-11-21：skew 门控移除，批判定段一并摘除。
-        """
-        if not self._pipe_fresh:
-            return
-        layers = sorted(self._pipe_fresh)
-        self._pipe_fresh = set()
-        w = self._pipe_ar.view(-1).copy_(self._pipe_buf.view(-1))
-        pg = None
-        if self._pipe_ep_group is not None:
-            pg = getattr(self._pipe_ep_group, "device_group", self._pipe_ep_group)
-        if pg is not None:
-            dist.all_reduce(w, group=pg)
-        w2d = w.view_as(self._pipe_buf)
-        if self._pipe_prep is None:
-            self._pipe_prep = self._pipe_build_prep(w2d.device)
-        prep = self._pipe_prep or {}
-        wf = w2d.float()
-
-        # 批量 wk 填充（失败 → 本表周期内永久回退 v2，本轮逐层 _solve_npu）
-        wk2d = prep.get("wk") if self._pipe_batch_ok else None
-        if wk2d is not None:
-            try:
-                self._pipe_batch_fill_wk(wf, prep)
-            except Exception:
-                self._pipe_batch_ok = False
-                self.gate_reject["npu_batch_error"] = self.gate_reject.get("npu_batch_error", 0) + 1
-                wk2d = None
-
-        # solve：内核逐层（numel=256 契约），wk 已批量就位；异常层就地回退 v2 路径
-        sp = prep.get("solve_pos", {})
-        fallback_done: set[int] = set()
-        for L in layers:
-            t = self.tables[L]
-            view = self.npu_views.get(L)
-            batched = view is not None and wk2d is not None and not self.debug and L in sp
-            if batched:
-                try:
-                    g = view.r2o.shape[0]
-                    n_log = _KERNEL_GEOMETRY[g]["n_logical"]
-                    probs, _ = torch.ops.lplb_npu.solve(
-                        wk2d[sp[L], :n_log].view(1, g, n_log // g),
-                        view.r2o, view.phy2log, self._npu_avail, *self._solve_extra)
-                    prep["probs"][sp[L], : probs.numel()].copy_(probs.reshape(-1))
-                    self._npu_solve_calls += 1
-                except Exception:
-                    self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
-                    self._pipe_batch_ok = False  # 布局/契约类错误会逐次复现 → 回退
-                    batched = False
-            if not batched:
-                try:
-                    if view is not None:
-                        ratio_edges = self._solve_npu(view, w2d[L, : t.n_logical])
-                    else:
-                        ratio_edges = self._solve(t, wf[L, : t.n_logical])
-                except Exception:
-                    self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
-                    ratio_edges = self._solve(t, wf[L, : t.n_logical])
-                fallback_done.add(L)
-                self._pipe_ratio_edges[L] = ratio_edges
-            self._pipe_valid.add(L)
-
-        # 批量比例提取（view 层一次 gather + where；失败 → 就地逐层 _solve_npu
-        # 重算并永久回退，绝不带着未定义 ratio 往下走）
-        r_all = None
-        if wk2d is not None:
-            try:
-                r_all = self._pipe_batch_extract(prep)
-            except Exception:
-                self._pipe_batch_ok = False
-                self.gate_reject["npu_batch_error"] = self.gate_reject.get("npu_batch_error", 0) + 1
-        if r_all is not None:
-            for L in layers:
-                if L in fallback_done or L not in sp:
-                    continue
-                self._pipe_ratio_edges[L] = r_all[sp[L], : self.tables[L].n_edges]
-        else:
-            for L in layers:
-                if L in fallback_done or L not in sp:
-                    continue
-                t = self.tables[L]
-                try:
-                    self._pipe_ratio_edges[L] = self._solve_npu(
-                        self.npu_views[L], w2d[L, : t.n_logical])
-                except Exception:
-                    self._pipe_ratio_edges[L] = self._solve(t, wf[L, : t.n_logical])
-
-        # 整缓冲单次清零（未参与层行本为 0，全量清等价；26 次 → 1 次）
-        self._pipe_buf.zero_()
-
-    def _redirect_pipelined(
-        self,
-        layer_id: int,
-        topk_ids: torch.Tensor,
-        flat: torch.Tensor,
-        tables: LayerTables,
-        ep_group,
-        view,
-        map_view,
-    ) -> torch.Tensor | None:
-        """步级流水路径：本层 count 写合并 buffer，map 用上一步 ratio。
-
-        步边界检测 = 层号回卷（递增序列出现 ≤ 即新步）。稀疏参与下边界可能
-        滞后 1-2 个合格步（层号未回卷时 buffer 跨步累积"各层最新计数"），
-        该混合语义跨 rank 一致、无集合通信风险，热工上可接受（v1 已知近似）。
-        ratio 滞后一个合格步：分流比例来自上一批的热度（相关性强）。
-        """
-        if layer_id <= self._pipe_last_layer:
-            self._pipe_flush()
-        self._pipe_last_layer = layer_id
-        self._pipe_ep_group = ep_group
-        self._ensure_pipe_buffers(flat.device)
-
-        # count（同老路径：内核档含假逻辑空间翻译）
-        fake_flat: torch.Tensor | None = None
-        matrix: torch.Tensor | None = None
-        if map_view is not None:
-            try:
-                fake_flat = map_view.log2fake[flat]
-                total_256, matrix = torch.ops.lplb_npu.count_idx(
-                    fake_flat, self._n_sms, 256)
-                # v4：持久 hist 缓冲（gather out= 直写，消掉 gather+to 两次分配；
-                # dtype 随内核输出定，copy_ 进 int32 buffer 时自动转换）
-                n_log = tables.n_logical
-                if (self._hist_tmp is None or self._hist_tmp.numel() < n_log
-                        or self._hist_tmp.dtype != total_256.dtype
-                        or self._hist_tmp.device != total_256.device):
-                    self._hist_tmp = torch.zeros(
-                        max(256, n_log), dtype=total_256.dtype, device=total_256.device)
-                hist = self._hist_tmp[:n_log]
-                torch.gather(total_256, 0, map_view.log2fake, out=hist)
-            except Exception:
-                self.gate_reject["npu_count_error"] = self.gate_reject.get("npu_count_error", 0) + 1
-                map_view, fake_flat, matrix = None, None, None
-        if map_view is None:
-            hist = torch.bincount(flat, minlength=tables.n_logical).to(torch.int32)
-        self._pipe_buf[layer_id, : tables.n_logical].copy_(hist)
-        self._pipe_fresh.add(layer_id)
-        self.count_calls += 1
-
-        # map：ratio 在（host 侧滞后有效性）→ 分流（首步 flush 前回退静态）
-        if layer_id not in self._pipe_valid:
-            return None
-        ratio_edges = self._pipe_ratio_edges[layer_id]
-        out = self._map_stage(
-            layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix)
         return out.reshape(topk_ids.shape).to(topk_ids.dtype)
 
     def _ensure_map_bufs(self, layer_id: int, tables: "LayerTables", device) -> dict:
