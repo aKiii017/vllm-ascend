@@ -318,7 +318,13 @@ class FlowAwareEplb(SwiftBalanceEplb):
         """
         target = self.num_original_experts // self.num_ranks
         dep = cur_layer_deployment.copy()
-        homes = {r: sorted(s) for r, s in home_slots.items()}
+        # 全 rank 物化（含零原件 rank）：_split_home_and_copy_slots 的
+        # defaultdict 只含有原件的 rank，转普通 dict 后零原件 rank（冗余
+        # 槽集中放置时出现，如冗余16 默认表下的末 rank 全副本槽）即丢失，
+        # _select_exports 按 range(num_ranks) 遍历 → KeyError 使 EPLB 子
+        # 进程首周期崩溃（1121 chain12 r16v3 实测，连锁导致引擎挂死）。
+        # 补全后该 rank 成为归一化的合法接收方，_select_exports 空表跳过。
+        homes = {r: sorted(home_slots.get(r, [])) for r in range(self.num_ranks)}
         copies = list(copy_slots)
         counts = np.bincount(
             cur_layer_deployment.reshape(-1).astype(np.int64), minlength=self.num_original_experts

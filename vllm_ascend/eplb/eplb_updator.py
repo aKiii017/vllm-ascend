@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 #
 # Todo: Once https://github.com/vllm-project/vllm/issues/22246 is merged in vllm. Remove this updator.
+import queue
+
 import numpy
 import torch
 import torch.distributed as dist
@@ -69,6 +71,8 @@ class EplbUpdator:
         self.update_info_all = []
 
         self.cur_iterations: torch.int64 = 0
+        # EPLB 子进程死亡后的永久降级开关（1121 chain12 教训，见 _fetch_update_info_guarded）
+        self._eplb_degraded: bool = False
         # 绝对步号（每次 forward_before 无条件 +1）：换表窗口的对齐基准。
         # cur_iterations 受热度期条件推进允许跨 rank 错位，不能作步号用
         # （1120 acc1 教训：按本地窗口序号对齐只同步了实时、没同步步号，
@@ -183,13 +187,45 @@ class EplbUpdator:
             self.expert_heat_collection_interval + self.algorithm_execution_interval - 1
         )
 
+    def _fetch_update_info_guarded(self, timeout_s: float = 60.0):
+        """带子进程存活守卫的 update_info 获取。
+
+        无守卫的 block_update_q.get() 在子进程崩溃（如策略侧异常）时永无
+        产出 → forward_before 挂死 → 本 rank 前向永久冻结（1121 chain12
+        r16v3 实测：FlowAware 策略 KeyError → 8 rank 子进程同崩 → 引擎
+        全挂，请求停摆）。超时后核对子进程存活：活着继续等（正常 update
+        秒级返回，60s 已极保守）；死亡返回 None，由调用方降级停用本 rank
+        的 EPLB 更新、引擎继续服务。注：仅部分 rank 子进程死亡时降级不
+        一致仍会在 _sync_update_window_start 的集合通信处暴露——本守卫
+        只修"确定性崩溃被放大成挂死"，集合一致性问题属 bug3 族另案。
+        """
+        while True:
+            try:
+                return self.eplb_process.block_update_q.get(timeout=timeout_s)
+            except queue.Empty:
+                if self.process is not None and not self.process.is_alive():
+                    logger.error(
+                        "[eplb/updator] no update_info after %ss and EPLB subprocess pid=%s is dead",
+                        timeout_s,
+                        self.process.pid,
+                    )
+                    return None
+
     def forward_before(self):
         # 绝对步号无条件推进（换表窗口的对齐基准，不受热度期条件推进影响）
         self.abs_step += 1
         # Batch after eplb process being triggered, get update info provided by eplb process
-        if self.get_update_info_flag():
-            self.update_info_all = self.eplb_process.block_update_q.get()
-            self._sync_update_window_start()
+        if not self._eplb_degraded and self.get_update_info_flag():
+            packed = self._fetch_update_info_guarded()
+            if packed is None:
+                self._eplb_degraded = True
+                logger.error(
+                    "[eplb/updator] EPLB subprocess dead on rank=%s; EPLB updates disabled, serving continues",
+                    self.rank_id,
+                )
+            else:
+                self.update_info_all = packed
+                self._sync_update_window_start()
         if self._weight_window_active():
             with record_function_or_nullcontext("EPLB generate p2p task"):
                 self._start_weight_update(self.update_info_all.pop(0))
