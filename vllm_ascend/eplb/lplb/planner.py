@@ -83,8 +83,13 @@ class LplbPlanner:
         self.solve_count: torch.Tensor | None = None  # int64 标量
         # debug：逐次调用耗时/正确性日志（含 NPU 同步点，仅验证期使用）
         self.debug: bool = bool(getattr(eplb_config, "lplb_debug", False))
-        self._time_sum = {"count": 0.0, "solve": 0.0, "map": 0.0, "total": 0.0}
+        self._time_sum = {"count": 0.0, "ar": 0.0, "solve": 0.0, "map": 0.0, "total": 0.0}
         self._time_n = 0
+        # host 端到端（零同步、常开）：redirect 入口→出口墙钟累计，
+        # 即"开启 LPLB 后每层新增的 host 耗时"，非 debug 形态也有数
+        self._host_sum_ms = 0.0
+        self._host_n = 0
+        self._host_max_ms = 0.0
         self.gate_reject: dict[str, int] = {}  # 回退/拒绝原因 → 次数（内核异常、前置条件不满足等）
         # 表重建 host 开销打点（预解挪 worker 子进程 d19f299bb 的窗口验证读数）
         self._rebuild_host_n = 0
@@ -242,13 +247,17 @@ class LplbPlanner:
                 f" kernel_solve={self._npu_solve_calls} kernel_avail_fail={kernel_fail}"
             )
         logger.info(
-            "[lplb] stats: solve=%d avail_fail=%d(%.3f%%) out_of_scope=%d gate_reject=%s%s",
+            "[lplb] stats: solve=%d avail_fail=%d(%.3f%%) out_of_scope=%d gate_reject=%s%s "
+            "host_avg=%.3fms host_max=%.3fms host_calls=%d",
             solve,
             avail_fail,
             avail_fail / solve * 100 if solve else 0.0,
             self.out_of_scope_experts,
             self.gate_reject,
             kernel_info,
+            self._host_sum_ms / max(self._host_n, 1),
+            self._host_max_ms,
+            self._host_n,
         )
 
     def metrics(self) -> dict[str, float]:
@@ -261,10 +270,14 @@ class LplbPlanner:
             "gate_reject": dict(self.gate_reject),
             "count_calls": self.count_calls,
             "avg_count_ms": self._time_sum["count"] / n,
+            "avg_ar_ms": self._time_sum["ar"] / n,
             "avg_solve_ms": self._time_sum["solve"] / n,
             "avg_map_ms": self._time_sum["map"] / n,
             "avg_total_ms": self._time_sum["total"] / n,
             "timed_calls": self._time_n,
+            "avg_host_ms": self._host_sum_ms / max(self._host_n, 1),
+            "max_host_ms": self._host_max_ms,
+            "host_calls": self._host_n,
         }
 
     # ---------------- 低频：表构建 ----------------
@@ -446,8 +459,27 @@ class LplbPlanner:
     ) -> torch.Tensor | None:
         """count → solve → map，返回物理 id；不可用时返回 None（回退 log2phy）。
 
-        输入为逻辑 id [T, K]（router 直出，无 padding、无共享专家）。
+        host 端到端计时（零同步、常开）：入口→出口墙钟 = "开启 LPLB 后
+        本层新增的 host 耗时"。不含设备异步尾巴、不扰动执行时序，
+        每次 2×perf_counter ≈ 0.2µs。输入为逻辑 id [T, K]（router 直出）。
         """
+        h0 = time.perf_counter()
+        try:
+            return self._redirect_impl(layer_id, topk_ids, need_all_reduce, ep_group)
+        finally:
+            d = (time.perf_counter() - h0) * 1e3
+            self._host_sum_ms += d
+            self._host_n += 1
+            if d > self._host_max_ms:
+                self._host_max_ms = d
+
+    def _redirect_impl(
+        self,
+        layer_id: int,
+        topk_ids: torch.Tensor,
+        need_all_reduce: bool,
+        ep_group,
+    ) -> torch.Tensor | None:
         tables = self.tables.get(layer_id)
         if tables is None:
             return None
@@ -483,6 +515,7 @@ class LplbPlanner:
             hist = torch.bincount(flat, minlength=tables.n_logical).to(torch.int32)
         self.count_calls += 1
         w_hist = hist
+        t_ar0 = self._tick()  # count 段结束 / AR 段开始（AR 未执行时两段间隔 ≈ 判断开销）
         if need_all_reduce and not use_static:
             w_hist = self._ar_buffer[: hist.numel()].copy_(hist)
             # ep_group 是 vllm GroupCoordinator(Patch)，torch.distributed 只接受
@@ -514,7 +547,7 @@ class LplbPlanner:
         t3 = self._tick()
 
         if self.debug:
-            self._log_call(layer_id, topk_ids, tables, ratio, hist, out, t0, t1, t2, t3)
+            self._log_call(layer_id, topk_ids, tables, ratio, hist, out, t0, t_ar0, t1, t2, t3)
         return out.reshape(topk_ids.shape).to(topk_ids.dtype)
 
     def _ensure_map_bufs(self, layer_id: int, tables: "LayerTables", device) -> dict:
@@ -601,6 +634,7 @@ class LplbPlanner:
         hist: torch.Tensor,
         out_flat: torch.Tensor,
         t0: float,
+        t_ar0: float,
         t1: float,
         t2: float,
         t3: float,
@@ -626,13 +660,14 @@ class LplbPlanner:
         edge_ratio = ratio[t.edge_expert].tolist()
         ratio_str = ",".join(f"{v:.2f}" for v in edge_ratio)
         logger.info(
-            "[lplb] layer=%s T=%s K=%s | count %.3fms solve %.3fms map %.3fms total %.3fms | "
+            "[lplb] layer=%s T=%s K=%s | count %.3fms ar %.3fms solve %.3fms map %.3fms total %.3fms | "
             "avail=%s m=%.4f d_max=%.4f resid=%.4f x_M=%.2e | edges=%s in_scope_tok=%s map_mismatch=%s "
             "ratio=[%s]",
             layer_id,
             topk_ids.shape[0],
             topk_ids.shape[1],
-            (t1 - t0) * 1e3,
+            (t_ar0 - t0) * 1e3,
+            (t1 - t_ar0) * 1e3,
             (t2 - t1) * 1e3,
             (t3 - t2) * 1e3,
             (t3 - t0) * 1e3,
@@ -648,7 +683,8 @@ class LplbPlanner:
         )
         if n_mismatch > 0:
             logger.warning("[lplb] layer=%s map 分流不精确：%s 条边实际与期望不符", layer_id, n_mismatch)
-        self._time_sum["count"] += (t1 - t0) * 1e3
+        self._time_sum["count"] += (t_ar0 - t0) * 1e3
+        self._time_sum["ar"] += (t1 - t_ar0) * 1e3
         self._time_sum["solve"] += (t2 - t1) * 1e3
         self._time_sum["map"] += (t3 - t2) * 1e3
         self._time_sum["total"] += (t3 - t0) * 1e3
