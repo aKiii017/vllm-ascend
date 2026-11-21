@@ -119,9 +119,7 @@ class LplbPlanner:
             getattr(eplb_config, "lplb_skew_metric", "static"))
         # 自适应触发跨步判定（gate 在 count 之前）：每层缓存上次判定；
         # 上次判定"均衡"且未到复核间隔 → 连 count 都不跑直接回退静态绑定，
-        # 稳态地板 = 每层每 N 步 1 次 count+判定（env 覆盖供验证窗口调参）。
-        # N=0 语义（2026-11-21）：不跳过——每层每步都做一次新鲜 count+判定，
-        # 判定"均衡"当步仍回退静态绑定，但下一步重新计数（无跨步缓存效应）
+        # 稳态地板 = 每层每 N 步 1 次 count+判定（env 覆盖供验证窗口调参）
         env_recheck = os.environ.get("LPLB_ASCEND_SKEW_RECHECK", "")
         try:
             self.skew_recheck_steps: int = (
@@ -556,8 +554,7 @@ class LplbPlanner:
         # ①− 自适应触发跨步判定（gate 在 count 之前）：上次判定"均衡"且未到
         # 复核间隔的层，连 count 都不跑，整层直接回退静态绑定——稳态下
         # count/AR/launch 节奏税每层每 N 步只付 1 次（1117 trace：+3.1ms/步
-        # 空隙税与 count 全局化 AR 均由"无失衡也照付全价"引起）。
-        # N=0 时本路径永不命中：每层每步新鲜判定，"均衡"回退只作用于当步
+        # 空隙税与 count 全局化 AR 均由"无失衡也照付全价"引起）
         if self.skew_threshold > 0 and not use_static:
             cached = self._gate_layer_cache.get(layer_id)
             if cached is not None and not cached[0] and cached[1] < self.skew_recheck_steps:
