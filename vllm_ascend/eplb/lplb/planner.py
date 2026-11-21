@@ -29,6 +29,7 @@ torch.where 在 device 上选择，avail 失败计数存 device 张量，读取�
 - 打散不用原 kernel 的 % N_e 形式，天然规避 gcd(499, N_e)≠1 的非置换缺陷
 """
 
+import json
 import os
 import threading
 import time
@@ -96,6 +97,10 @@ class LplbPlanner:
         self._rebuild_host_ms = 0.0
         self._rebuild_host_max = 0.0
         self._rebuild_hit = 0
+        # 表重建代数（分流比快照按此对齐放置版本）+ 分流比落盘路径
+        # （观测旁路：stats 线程 60s 采样，空串=关）
+        self._rebuild_epoch = 0
+        self._ratio_dump_path = os.environ.get("LPLB_ASCEND_RATIO_DUMP", "")
         # 运行期门控文件（验证专用，免重启 A/B）：LPLB_ASCEND_GATE_FILE=<path> 后，
         # 文件内容为 "0" 时全层回退 log2phy；1s 缓存，缺文件/读失败视为开（生产默认不设）
         self.gate_file: str = os.environ.get("LPLB_ASCEND_GATE_FILE", "")
@@ -259,6 +264,43 @@ class LplbPlanner:
             self._host_max_ms,
             self._host_n,
         )
+        self._dump_ratio_once()
+
+    def _dump_ratio_once(self) -> None:
+        """分流比快照落盘（观测旁路，仅 stats 线程调用，60s 一次）。
+
+        每层记录边子集的原件分流比 ratio_to_orig（冗余侧 = 1 - ratio_to_orig）。
+        读的是 map 持久缓冲的最近一步值（live 模式逐步求解 → 采样为瞬时快照；
+        static 模式为预解常量）。D2H 与文件写在后台线程，不碰 forward 路径。
+        """
+        path = self._ratio_dump_path
+        if not path:
+            return
+        snap = {
+            "ts": time.time(),
+            "rebuild_epoch": self._rebuild_epoch,
+            "count_calls": self.count_calls,
+            "layers": {},
+        }
+        for layer_id in sorted(self._map_bufs):
+            t = self.tables.get(layer_id)
+            if t is None:
+                continue
+            edges = t.edge_expert.cpu().tolist()
+            ratio = self._map_bufs[layer_id]["ratio"].detach().float().cpu().tolist()
+            snap["layers"][str(layer_id)] = {
+                "n_edges": int(t.n_edges),
+                "edge_expert": edges,
+                "ratio_to_orig": [ratio[e] for e in edges],
+            }
+        try:
+            d = os.path.dirname(path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            with open(path, "a") as f:
+                f.write(json.dumps(snap, ensure_ascii=False) + "\n")
+        except Exception:
+            logger.warning("[lplb] ratio dump 写入失败（不影响服务）", exc_info=True)
 
     def metrics(self) -> dict[str, float]:
         """读取监控指标（含 host 同步，仅供打点/日志低频调用）。"""
@@ -332,6 +374,7 @@ class LplbPlanner:
         None/无效则回退原有全量路径。
         """
         _t_rebuild_start = time.perf_counter()
+        self._rebuild_epoch += 1
         tables: "LayerTables" | None = None
         if (
             isinstance(presolved, dict)
