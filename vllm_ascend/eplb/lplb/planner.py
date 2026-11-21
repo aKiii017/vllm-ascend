@@ -85,7 +85,7 @@ class LplbPlanner:
         self.debug: bool = bool(getattr(eplb_config, "lplb_debug", False))
         self._time_sum = {"count": 0.0, "solve": 0.0, "map": 0.0, "total": 0.0}
         self._time_n = 0
-        self.gate_reject: dict[str, int] = {}  # 门控拒绝原因 → 次数
+        self.gate_reject: dict[str, int] = {}  # 回退/拒绝原因 → 次数（内核异常、前置条件不满足等）
         # 表重建 host 开销打点（预解挪 worker 子进程 d19f299bb 的窗口验证读数）
         self._rebuild_host_n = 0
         self._rebuild_host_ms = 0.0
@@ -100,51 +100,24 @@ class LplbPlanner:
         # ratio_static），"live"/缺省 = 逐步求解
         self.mode_file: str = os.environ.get("LPLB_ASCEND_MODE_FILE", "")
         self._mode_cache: tuple[float, str] = (0.0, "live")
-        # 自适应触发：rank 负载 max/mean 低于阈值时跳过本步 LPLB（均衡批无
-        # 收益，省 solve+map）。0=关闭。env 覆盖供验证窗口调参。
-        # 判定口径 skew_metric（1118 断环）："static" = 静态绑定负载（f_mat+
-        # 入域边原件侧；地板 ~1.19，阈值须 ≥1.3 且受 §35 反馈环困扰）；
-        # "slot" = 槽位负载（二实例 0.5/0.5 分摊，与 EPLB 槽位 imbalance 同
-        # 目标、与 1.0 对齐；门控行为不改变其放置目标 → 反馈环断开）。
-        env_skew = os.environ.get("LPLB_ASCEND_SKEW_THRESHOLD", "")
-        if env_skew:
-            try:
-                self.skew_threshold: float = float(env_skew)
-            except ValueError:
-                self.skew_threshold = 0.0
-        else:
-            self.skew_threshold = float(getattr(eplb_config, "lplb_skew_threshold", 0.0))
-        env_metric = os.environ.get("LPLB_ASCEND_SKEW_METRIC", "")
-        self.skew_metric: str = env_metric or str(
-            getattr(eplb_config, "lplb_skew_metric", "static"))
-        # 自适应触发跨步判定（gate 在 count 之前）：每层缓存上次判定；
-        # 上次判定"均衡"且未到复核间隔 → 连 count 都不跑直接回退静态绑定，
-        # 稳态地板 = 每层每 N 步 1 次 count+判定（env 覆盖供验证窗口调参）
-        env_recheck = os.environ.get("LPLB_ASCEND_SKEW_RECHECK", "")
-        try:
-            self.skew_recheck_steps: int = (
-                int(env_recheck) if env_recheck
-                else int(getattr(eplb_config, "lplb_skew_recheck_steps", 8))
-            )
-        except (TypeError, ValueError):
-            self.skew_recheck_steps = 8
-        self._gate_layer_cache: dict[int, tuple[bool, int]] = {}  # layer -> (上次判定, 距判定步数)
-        self.count_calls: int = 0  # count 实际执行次数（缓存跳过不计；metrics 暴露）
+        # 2026-11-21：自适应触发（skew 门控/复核缓存/设备 flag）整体移除，
+        # 回到原始语义——每层每步无条件 count→solve→map（历史链见
+        # f60b547bb/04e51c86d/6c0e12d06，回退时一并摘除）。
+        self.count_calls: int = 0  # count 实际执行次数（metrics 暴露）
         self._last_stat_log = 0.0  # 上次汇总日志的 monotonic 时刻
         # 步级流水模式（1118 §28 修复②，env 默认关）：count 写合并 buffer、map 用
-        # 上一步 ratio、下一步首层一次合并 AR（26 次 → 1 次）+ 批量判定（26 次
-        # host 同步 → 1 次）+ solve 异步入队。仅 need_all_reduce 路径生效；
+        # 上一步 ratio、下一步首层一次合并 AR（26 次 → 1 次）+ solve 异步入队。
+        # 仅 need_all_reduce 路径生效；
         # 语义变化 = ratio 滞后一个合格步（热度相关性强，可接受，见 §36 设计）
         self.pipelined: bool = os.environ.get("LPLB_ASCEND_PIPELINED", "0") == "1"
         self._pipe_buf: torch.Tensor | None = None  # [n_layers, max_n_logical] int32
         self._pipe_ar: torch.Tensor | None = None   # 同尺寸 AR 缓冲
         self._pipe_ratio_edges: dict[int, torch.Tensor] = {}  # 上一步 solve 结果
-        self._pipe_flags_dev: dict[int, torch.Tensor | None] = {}  # 设备侧判定 flag
-        self._pipe_valid: set[int] = set()  # ratio 可用（上一步判定通过）的层
+        self._pipe_valid: set[int] = set()  # ratio 可用（首步 flush 后）的层
         self._pipe_fresh: set[int] = set()  # 本合格步已写 count 的层
         self._pipe_last_layer: int = -1
         self._pipe_ep_group = None
-        # flush 批量预置（1119 v3：堆叠 slot_mat / wk 索引 / ratio 索引），
+        # flush 批量预置（1119 v3：堆叠 wk 索引 / ratio 索引），
         # 表重建时置 None 重建
         self._pipe_prep: dict | None = None
         # 批化路径健康位：任一批化算子异常 → 本次起永久回退 v2 逐层（表重建时
@@ -453,9 +426,7 @@ class LplbPlanner:
             if map_view is not None:
                 map_view = map_view.to_device(self.device)
         self.tables[layer_id] = tables
-        # 放置已变 → 静态绑定口径负载随之变化，该层自适应触发判定失效；
-        # 步级流水的上一步 ratio 也随旧表作废（防新放置配旧比例）
-        self._gate_layer_cache.pop(layer_id, None)
+        # 放置已变 → 步级流水的上一步 ratio 随旧表作废（防新放置配旧比例）
         self._pipe_valid.discard(layer_id)
         self._pipe_ratio_edges.pop(layer_id, None)
         self._pipe_prep = None  # 视图/表已变，flush 批量预置整体重建
@@ -475,39 +446,6 @@ class LplbPlanner:
             "on" if view is not None else "off",
             "on" if map_view is not None else "off",
         )
-
-    def _skew_ok(self, t: LayerTables, w: torch.Tensor) -> bool:
-        """自适应触发判定：rank 负载 max/mean ≥ 阈值才值得分流。
-
-        口径由 skew_metric 决定（1118 断环）：
-        - "static"：静态绑定负载 = 固定专家（f_mat@w）+ 入域边原件侧（静态绑定
-          全走原件）。地板 ~1.19（§33），且门控关闭经 EPLB 热度反馈推高自身（§35）。
-        - "slot"：槽位负载 = slot_mat@w（二实例 0.5/0.5、出域 1/n），与 EPLB
-          槽位 imbalance 同目标、与 1.0 对齐；门控关闭不改变其放置目标 → 断环。
-
-        **必须是 (t, w) 的纯函数**（1117 q3_skew15 事故）：redirect 决策是全局
-        路由决定，8 个 rank 必须逐位一致——本函数曾被 50ms 墙钟 TTL 缓存且跨层
-        共享，各 rank 时钟相位差使判定分歧 → 有的 rank 跳过 count 的 all_reduce
-        而其他 rank 照进 → HCCL 集合通信不齐挂死（vector core timeout 击杀）。
-        任何缓存/共享语义（按步、按层）都只能建在跨 rank 确定性键上；
-        .item() 同步成本已由 ①− 跨步缓存摊薄到新鲜复核步，无需再省。
-        """
-        try:
-            skew = self._skew_value(t, w)
-            return bool((skew >= self.skew_threshold).item())
-        except Exception:  # noqa: BLE001 —— 门控失败按触发处理（保守）
-            return True
-
-    def _skew_value(self, t: LayerTables, w: torch.Tensor) -> torch.Tensor:
-        """_skew_ok 的设备侧数值（0 维 tensor，不做 host 同步）——
-        供步级流水模式批量判定：逐层算完后一次 .tolist() 拉回，26 次同步 → 1 次。"""
-        w = w.float()
-        if self.skew_metric == "slot":
-            loads = t.slot_mat @ w
-        else:
-            loads = t.f_mat @ w
-            loads.index_add_(0, t.w_rows[: t.n_edges].long(), w[t.edge_expert])
-        return loads.max() / loads.mean().clamp(min=1.0)
 
     def _gate_open(self) -> bool:
         """运行期门控：只读内存缓存，返回后台线程最近一次刷新的结果。
@@ -551,18 +489,6 @@ class LplbPlanner:
         # 静态表模式：分流比例来自重建时预解的 ratio_static（周期热度），
         # map 只需本地计数——跳过热度 AR（静态比例与逐步热度无关）
         use_static = self._static_active() and tables.ratio_static is not None
-        # ①− 自适应触发跨步判定（gate 在 count 之前）：上次判定"均衡"且未到
-        # 复核间隔的层，连 count 都不跑，整层直接回退静态绑定——稳态下
-        # count/AR/launch 节奏税每层每 N 步只付 1 次（1117 trace：+3.1ms/步
-        # 空隙税与 count 全局化 AR 均由"无失衡也照付全价"引起）
-        if self.skew_threshold > 0 and not use_static:
-            cached = self._gate_layer_cache.get(layer_id)
-            if cached is not None and not cached[0] and cached[1] < self.skew_recheck_steps:
-                self._gate_layer_cache[layer_id] = (cached[0], cached[1] + 1)
-                self.gate_reject["skew_below_cached"] = (
-                    self.gate_reject.get("skew_below_cached", 0) + 1
-                )
-                return None
         # 步级流水（§28 修复②）：MC2/AllToAll 路径改走合并 AR + 上一步 ratio
         if self.pipelined and not use_static and need_all_reduce:
             return self._redirect_pipelined(
@@ -591,19 +517,6 @@ class LplbPlanner:
             pg = getattr(ep_group, "device_group", ep_group)
             dist.all_reduce(w_hist, group=pg)
         t1 = self._tick()
-
-        # ①½ 自适应触发（新鲜判定 + 缓存回填）：静态绑定口径的 rank 负载
-        # max/mean 低于阈值 = 本批已均衡，LPLB 无收益，整层回退静态绑定。
-        # live 模式判定结果写入跨步缓存（驱动下个 N 步的 ①− 快速路径）。
-        # 判定为每层纯函数（_skew_ok 无任何 rank 本地状态）——跨 rank
-        # 逐位一致是集合通信正确性的硬前提，不允许墙钟/相位类输入
-        if self.skew_threshold > 0:
-            ok = self._skew_ok(tables, w_hist)
-            if not use_static:
-                self._gate_layer_cache[layer_id] = (ok, 0)
-            if not ok:
-                self.gate_reject["skew_below"] = self.gate_reject.get("skew_below", 0) + 1
-                return None
 
         # ② solve（§4.2）：LP 输出每条边流向原件的比例
         # 静态表模式直接取预解比例；逐步模式走 NPU 内核（视图可映射时），
@@ -645,19 +558,12 @@ class LplbPlanner:
     def _pipe_build_prep(self, device: torch.device) -> dict | None:
         """v3 flush 批量预置（表重建后首次 flush 重建，分钟级频率）：
 
-        - slot_stack：全部层 slot_mat 堆叠 [L, P, N]，slot 度量的批判定用；
-          层间形状不齐或缺席 → 整段缺省，回退逐层 _skew_value。
         - wk/probs/src/scale/flat/ridx/flipb：视图层 solve 输入填充与输出提取
           的堆叠索引；无内核视图（_wk_buffer 未分配）→ 缺省，回退逐层 _solve_npu。
         padding 全部落 0 / 指向尾列垃圾位（内核只读 [:n_log] 前缀），
         多次写同址值恒 0，无写序歧义。"""
         prep: dict = {}
         layers = sorted(self.tables)
-        if self.skew_metric == "slot" and layers:
-            mats = [self.tables[L].slot_mat for L in layers]
-            if all(m.shape == mats[0].shape for m in mats):
-                prep["slot_stack"] = torch.stack([m.float() for m in mats])
-                prep["flag_pos"] = {L: i for i, L in enumerate(layers)}
         vlayers = [L for L in layers if L in self.npu_views]
         if vlayers and self._wk_buffer is not None:
             try:
@@ -709,30 +615,22 @@ class LplbPlanner:
         return torch.where(prep["flipb"], 1.0 - p, p)
 
     def _pipe_flush(self) -> None:
-        """处理挂起 buffer：1 次合并 AR → 设备侧判定 → 全量 solve，零 host 同步。
+        """处理挂起 buffer：1 次合并 AR → 全量 solve，零 host 同步。
 
         1118 v2（F 窗 trace 定位）：v1 的 tolist 同步在步首造成 1-2ms host 阻塞，
         各 rank 时长不一 → 步首失步脉冲 → 模型自身 1155 次 AR 的 p50 从 390µs
         涨到 996µs（+700ms/窗，摊入 TTFT 即 +4.4% 残留）。v2 去同步化：
-        - 判定 flag 留设备侧（skew >= threshold 的 0 维 bool tensor）；
         - solve 对全部到期层无条件入队（~3 层 × 114µs，浪费可忽略）；
-        - map 消费时设备侧选择 ratio = where(flag, solved, 1.0)
-          （flag 假 = 全走原件 = 静态绑定语义）；
-        - host 的 G-skip/激活位从上一次 flush 的旧 flag 读（旧张量早已算完，
-          读取零等待）——跳过决策滞后两步（与既有一步滞后同类）。
-        层集合跨 rank 一致（①− 状态 rank 一致），AR 参与逐 bit 对齐。
+        层集合跨 rank 一致，AR 参与逐 bit 对齐。
 
         1119 v3（F3r1 trace 定位）：v2 零同步，但步尾仍是 26 层 × ~13 次 host
-        dispatch（判定 5 + wk 填充 5 + 内核 1 + 提取 3）。正常 host 相位被
+        dispatch（wk 填充 5 + 内核 1 + 提取 3 等）。正常 host 相位被
         enqueue 预跑余量吸收；慢 host 相位下余量耗尽 → 步尾 5-20ms 设备空隙
-        + 逐层 1-2ms 微隙（r1 live 空闲 +432ms 的两族成分）。v3 批化：判定 /
+        + 逐层 1-2ms 微隙（r1 live 空闲 +432ms 的两族成分）。v3 批化：
         solve 预备 / 比例提取跨层堆叠成单次 dispatch（内核调用受 numel=256
         契约限制仍逐层），~340 → ~60 次/步。几何不齐 / debug / 异常自动回退
-        v2 逐层路径；批判定与逐层判定同为 (tables, w) 的确定性函数，跨 rank
-        逐位一致性不变。
+        v2 逐层路径。2026-11-21：skew 门控移除，批判定段一并摘除。
         """
-        # 先收割上一轮的设备 flag（零等待）→ 更新 host 侧状态
-        self._pipe_harvest_flags()
         if not self._pipe_fresh:
             return
         layers = sorted(self._pipe_fresh)
@@ -749,17 +647,6 @@ class LplbPlanner:
         prep = self._pipe_prep or {}
         wf = w2d.float()
 
-        # 批量判定（slot 度量）：堆叠 slot_mat 一次 bmm 出全部层 flag
-        flags_b = None
-        if self._pipe_batch_ok and "slot_stack" in prep and self.skew_threshold > 0:
-            try:
-                loads = torch.bmm(prep["slot_stack"], wf.unsqueeze(2)).squeeze(2)
-                flags_b = (loads.max(dim=1).values
-                           / loads.mean(dim=1).clamp(min=1.0)) >= self.skew_threshold
-            except Exception:
-                self._pipe_batch_ok = False
-                self.gate_reject["npu_batch_error"] = self.gate_reject.get("npu_batch_error", 0) + 1
-
         # 批量 wk 填充（失败 → 本表周期内永久回退 v2，本轮逐层 _solve_npu）
         wk2d = prep.get("wk") if self._pipe_batch_ok else None
         if wk2d is not None:
@@ -775,14 +662,6 @@ class LplbPlanner:
         fallback_done: set[int] = set()
         for L in layers:
             t = self.tables[L]
-            # 判定 flag：设备侧 0 维 bool（threshold=0 时恒真，与老路径一致）
-            if self.skew_threshold > 0:
-                if flags_b is not None:
-                    flag = flags_b[prep["flag_pos"][L]]
-                else:
-                    flag = self._skew_value(t, w2d[L, : t.n_logical]) >= self.skew_threshold
-            else:
-                flag = None
             view = self.npu_views.get(L)
             batched = view is not None and wk2d is not None and not self.debug and L in sp
             if batched:
@@ -809,7 +688,6 @@ class LplbPlanner:
                     ratio_edges = self._solve(t, wf[L, : t.n_logical])
                 fallback_done.add(L)
                 self._pipe_ratio_edges[L] = ratio_edges
-            self._pipe_flags_dev[L] = flag
             self._pipe_valid.add(L)
 
         # 批量比例提取（view 层一次 gather + where；失败 → 就地逐层 _solve_npu
@@ -839,25 +717,6 @@ class LplbPlanner:
 
         # 整缓冲单次清零（未参与层行本为 0，全量清等价；26 次 → 1 次）
         self._pipe_buf.zero_()
-
-    def _pipe_harvest_flags(self) -> None:
-        """读取上一轮 flush 的设备 flag（值早已算完，tolist 即回）→ 更新
-        G-skip 缓存 / 观测计数 / 本层激活位。跨 rank 逐位一致（flag 是
-        AR 后数据的确定函数）。"""
-        if not self._pipe_flags_dev:
-            return
-        for L, flag in list(self._pipe_flags_dev.items()):
-            if flag is None:  # threshold=0：无判定，视作通过
-                ok = True
-            else:
-                ok = bool(flag.item())
-                self.gate_reject.setdefault("skew_below" if not ok else "skew_pass", 0)
-                self.gate_reject["skew_below" if not ok else "skew_pass"] = (
-                    self.gate_reject["skew_below" if not ok else "skew_pass"] + 1)
-            self._gate_layer_cache[L] = (ok, 0)
-            if not ok:
-                self._pipe_valid.discard(L)
-        self._pipe_flags_dev = {}
 
     def _redirect_pipelined(
         self,
@@ -909,35 +768,26 @@ class LplbPlanner:
         self._pipe_fresh.add(layer_id)
         self.count_calls += 1
 
-        # map：ratio 在（host 侧滞后有效性）→ 分流；设备 flag 假则 ratio=1
-        #（全走原件 = 静态绑定语义）——选择在设备侧完成，无 host 同步
+        # map：ratio 在（host 侧滞后有效性）→ 分流（首步 flush 前回退静态）
         if layer_id not in self._pipe_valid:
             return None
         ratio_edges = self._pipe_ratio_edges[layer_id]
-        flag = self._pipe_flags_dev.get(layer_id)
-        if flag is not None:
-            # v4：持久 ones（ones_like 分配+Fill 是实测停等位点之一）
-            bufs = self._ensure_map_bufs(layer_id, tables, ratio_edges.device)
-            ratio_edges = torch.where(
-                flag, ratio_edges, bufs["ones"][: ratio_edges.numel()])
         out = self._map_stage(
             layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix)
         return out.reshape(topk_ids.shape).to(topk_ids.dtype)
 
     def _ensure_map_bufs(self, layer_id: int, tables: "LayerTables", device) -> dict:
-        """v4 持久 map 缓冲（ratio/ow/ones）：形状随表重建变，惰性重建。
-        消除 map 段 zeros/full/ones_like 的分配+Fill 位点（慢相位分配停等）。"""
+        """v4 持久 map 缓冲（ratio/ow）：形状随表重建变，惰性重建。
+        消除 map 段 zeros/full 的分配+Fill 位点（慢相位分配停等）。"""
         bufs = self._map_bufs.get(layer_id)
         if (bufs is None
                 or bufs["ratio"].numel() != tables.n_logical
                 or bufs["ow"].numel() != tables.ep_size * 2
-                or bufs["ones"].numel() < max(tables.n_edges, 1)
                 or bufs["ratio"].device != device):
             bufs = {
                 "ratio": torch.zeros(tables.n_logical, dtype=torch.float32, device=device),
                 "ow": torch.full(
                     (tables.ep_size * 2,), FALLBACK_RATIO, dtype=torch.float32, device=device),
-                "ones": torch.ones(max(tables.n_edges, 1), dtype=torch.float32, device=device),
             }
             self._map_bufs[layer_id] = bufs
         return bufs

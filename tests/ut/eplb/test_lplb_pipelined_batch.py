@@ -1,9 +1,8 @@
-# 1119 v3 批化 flush 的回归：
-# 1) slot 度量下批判定（bmm 堆叠）与逐层判定逐位等价、跨步稳定；
+# 1119 v3 批化 flush 的回归（2026-11-21 门控移除后保留批化本体覆盖）：
+# 1) 批化路径与 v2 逐层路径同输入 → 同输出；
 # 2) 整缓冲单次清零后未参与层行为不变（AR 数据无陈旧残留）；
 # 3) prep 重建失效：update_layer_tables 后批路径随新表重算。
-# 等价性判定方法：monkeypatch _pipe_build_prep 返回 None 强制走 v2 逐层
-# 路径，与批化路径同输入对比输出与判定计数。
+# 等价性判定方法：monkeypatch _pipe_build_prep 返回 None 强制走 v2 逐层路径。
 
 import os
 import unittest
@@ -13,7 +12,6 @@ import torch
 
 from vllm_ascend.eplb.lplb.planner import LplbPlanner
 
-os.environ.setdefault("LPLB_ASCEND_SKEW_METRIC", "slot")
 
 
 def _placement_to_global_map(rank_slots, n_logical):
@@ -37,7 +35,7 @@ def _two_layer_case():
     return global_map, log2phy
 
 
-def _make_planner(threshold, batch=True):
+def _make_planner(batch=True):
     planner = LplbPlanner(
         SimpleNamespace(
             lplb_min_tokens=0,
@@ -46,9 +44,6 @@ def _make_planner(threshold, batch=True):
             lplb_use_npu_solve=False,
             lplb_use_npu_count_map=False,
             lplb_refine_from=1,
-            lplb_skew_threshold=threshold,
-            lplb_skew_recheck_steps=3,
-            lplb_skew_metric="slot",
         )
     )
     planner.pipelined = True
@@ -84,25 +79,21 @@ def _run_step(planner, batch):
 
 class TestPipelinedBatchFlush(unittest.TestCase):
 
-    def test_batched_verdict_equivalence(self):
-        """批化判定与逐层判定：同输入 → 同输出、同判定计数（slot 度量）。"""
-        for threshold in (0.0, 1.2, 2.0, 3.0):
-            a = _make_planner(threshold, batch=True)
-            b = _make_planner(threshold, batch=False)
-            for batch in (_concentrated(), _concentrated(), _uniform_exact(),
-                          _uniform_exact(), _concentrated()):
-                oa, ob = _run_step(a, batch), _run_step(b, batch)
-                for x, y in zip(oa, ob):
-                    self.assertEqual(x is None, y is None, threshold)
-                    if x is not None:
-                        self.assertTrue(torch.equal(x, y), threshold)
-            for key in ("skew_pass", "skew_below"):
-                self.assertEqual(a.gate_reject.get(key, 0), b.gate_reject.get(key, 0),
-                                 (threshold, key))
+    def test_batched_vs_perlayer_equivalence(self):
+        """批化路径与 v2 逐层路径：同输入 → 同输出。"""
+        a = _make_planner(batch=True)
+        b = _make_planner(batch=False)
+        for batch in (_concentrated(), _concentrated(), _uniform_exact(),
+                      _uniform_exact(), _concentrated()):
+            oa, ob = _run_step(a, batch), _run_step(b, batch)
+            for x, y in zip(oa, ob):
+                self.assertEqual(x is None, y is None)
+                if x is not None:
+                    self.assertTrue(torch.equal(x, y))
 
     def test_whole_buffer_zero_no_stale_rows(self):
         """整缓冲清零：只计一层时另一层行必须为 0（AR 无陈旧混入）。"""
-        p = _make_planner(0.0)
+        p = _make_planner()
         _run_step(p, _concentrated())
         p.redirect(0, _concentrated(), True, None)  # 触发 flush（层号回卷）
         # 步 2 只有层 0 计数；层 1 行在 flush 后必须保持 0
@@ -111,18 +102,41 @@ class TestPipelinedBatchFlush(unittest.TestCase):
         self.assertNotIn(1, p._pipe_fresh)
 
     def test_prep_invalidated_on_rebuild(self):
-        """表重建后 prep 必须重建（放置变了判定矩阵随之变）。"""
-        p = _make_planner(2.0)
+        """表重建后 prep 必须重建（堆叠索引随新表变）——需内核批化段激活
+        （假视图 + _wk_buffer），否则 prep 合法保持 None。"""
+        from vllm_ascend.eplb.lplb.npu_solve import NpuSolveView
+
+        def fake_view(e, m):
+            return NpuSolveView(
+                dup=2,
+                r2o=torch.arange(16, dtype=torch.int32).reshape(8, 2) % 8,
+                phy2log=torch.zeros(8 * 34, dtype=torch.int32),
+                ratio_idx=torch.arange(e, dtype=torch.int64),
+                flip=torch.tensor([k % 2 == 0 for k in range(e)]),
+                edge_o=torch.zeros(e, dtype=torch.int64),
+                edge_c=torch.zeros(e, dtype=torch.int64),
+                edge_color=torch.zeros(e, dtype=torch.int64),
+                wk_idx=torch.arange(m, dtype=torch.int64),
+                wk_src=torch.arange(m, dtype=torch.int64) % 8,
+                wk_scale=torch.ones(m, dtype=torch.float32),
+            )
+
+        p = _make_planner()
+        p._wk_buffer = torch.zeros(512, dtype=torch.int32)
+        p._npu_avail = torch.zeros(1, dtype=torch.int32)
+        p._solve_extra = ()
+        p.npu_views = {0: fake_view(3, 5), 1: fake_view(5, 3)}
         _run_step(p, _concentrated())
         _run_step(p, _concentrated())
         self.assertIsNotNone(p._pipe_prep)
-        old_stack = p._pipe_prep["slot_stack"]
+        old_wk = p._pipe_prep["wk"]
         global_map, log2phy = _two_layer_case()
         p.update_layer_tables(0, global_map, log2phy.clone(), heat=torch.ones(8))
         self.assertIsNone(p._pipe_prep)  # 已失效
+        p.npu_views = {0: fake_view(3, 5), 1: fake_view(5, 3)}  # 重建后视图恢复
         _run_step(p, _concentrated())
         self.assertIsNotNone(p._pipe_prep)
-        self.assertFalse(p._pipe_prep["slot_stack"] is old_stack)
+        self.assertFalse(p._pipe_prep["wk"] is old_wk)
 
 
 if __name__ == "__main__":
@@ -134,7 +148,7 @@ class TestBatchHelpers(unittest.TestCase):
     where 形状错，CPU UT 无内核未覆盖 → 本测试直测 helper，不依赖内核）。"""
 
     def _planner_with_fake_views(self, views):
-        p = _make_planner(0.0)
+        p = _make_planner()
         p._wk_buffer = torch.zeros(512, dtype=torch.int32)  # 手动开启内核档缓冲
         p._npu_avail = torch.zeros(1, dtype=torch.int32)
         p._solve_extra = ()
@@ -191,7 +205,7 @@ class TestMapBufPersistence(unittest.TestCase):
     """v4 持久 map 缓冲：重复调用输出恒等（无残留态）+ 表重建失效重建。"""
 
     def test_repeated_calls_identical(self):
-        a = _make_planner(0.0)
+        a = _make_planner()
         for _ in range(2):
             _run_step(a, _concentrated())  # 预热：越过首步无 ratio 的冷启动
         outs1 = [_run_step(a, _concentrated()) for _ in range(3)]
@@ -204,7 +218,7 @@ class TestMapBufPersistence(unittest.TestCase):
         self.assertTrue(a._map_bufs)  # 缓冲已建立且被复用
 
     def test_map_bufs_invalidated_on_rebuild(self):
-        p = _make_planner(0.0)
+        p = _make_planner()
         _run_step(p, _concentrated())
         _run_step(p, _concentrated())
         self.assertTrue(p._map_bufs)

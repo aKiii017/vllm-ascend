@@ -660,7 +660,7 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
         if self.log2phy is not None:
             if self._lplb_enabled:
                 # LPLB：逻辑 id 经 LP 动态分流（count→solve→map）；
-                # 门控/求解失败时返回 None，回退静态查表
+                # 无表/空批/流水冷启动时返回 None，回退静态查表
                 redirected = lplb_redirect(self, topk_ids, enable_force_load_balance)
                 topk_ids = redirected if redirected is not None else self.log2phy[topk_ids]
             else:

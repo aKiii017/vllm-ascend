@@ -17,7 +17,8 @@
 """步级流水模式（§28 修复②，LPLB_ASCEND_PIPELINED）单元测试。
 
 CPU 可跑：need_all_reduce=True + ep_group=None → flush 走本地 buffer
-（与 AllGather 同语义），验证步边界/滞后一步 ratio/判定回填/重建失效/确定性。
+（与 AllGather 同语义），验证步边界/滞后一步 ratio/重建失效/确定性。
+2026-11-21：skew 门控移除，判定类用例一并删除。
 """
 
 import unittest
@@ -50,7 +51,7 @@ def _two_layer_case():
     return global_map, log2phy
 
 
-def _make_planner(threshold=0.0):
+def _make_planner():
     planner = LplbPlanner(
         SimpleNamespace(
             lplb_min_tokens=0,
@@ -59,8 +60,6 @@ def _make_planner(threshold=0.0):
             lplb_use_npu_solve=False,
             lplb_use_npu_count_map=False,
             lplb_refine_from=1,
-            lplb_skew_threshold=threshold,
-            lplb_skew_recheck_steps=3,
         )
     )
     planner.pipelined = True
@@ -125,28 +124,7 @@ class TestPipelinedBasic(unittest.TestCase):
         self.assertEqual(p._pipe_fresh, {0})  # 步 2 仅层 0 已写
 
 
-class TestPipelinedGate(unittest.TestCase):
-
-    def test_verdict_reject_propagates_to_next_step(self):
-        # v2 去同步化：判定 flag 留设备侧，host 在下一次 flush 收割——拒绝比
-        # v1 多滞后一个 flush（步 4 的均衡计数在步 5 flush 判定、步 6 生效）
-        p = _make_planner(threshold=2.0)
-        _run_step(p, _concentrated())  # 步 1 偏斜批
-        outs = _run_step(p, _concentrated())  # 步 2：flush 解出偏斜 ratio → 分流
-        self.assertTrue(all(o is not None for o in outs))
-        outs = _run_step(p, _uniform_exact())  # 步 3：均衡批写 buffer（map 仍用偏斜 ratio）
-        self.assertTrue(all(o is not None for o in outs))
-        _run_step(p, _uniform_exact())  # 步 4：均衡计数入 buffer
-        outs = _run_step(p, _uniform_exact())  # 步 5：flush 收割均衡 flag；首层 ①−
-        # 检查先于本步 flush → 首层走 identity-ratio map（非 None 但语义=静态
-        # 绑定），次层起 G-skip 生效
-        self.assertIsNotNone(outs[0])
-        self.assertIsNone(outs[1])
-        outs = _run_step(p, _uniform_exact())  # 步 6：全层 G-skip 生效
-        self.assertTrue(all(o is None for o in outs))
-        # 全层跳过的步不进流水分支 → flush 不触发 → 旧 flag 挂起待恢复计数时
-        # 收割（自恢复设计）——本序列只收割了一次：below=2（两层各一）
-        self.assertEqual(p.gate_reject.get("skew_below"), 2)
+class TestPipelinedRebuild(unittest.TestCase):
 
     def test_rebuild_invalidates_pipe_ratio(self):
         p = _make_planner()
@@ -164,7 +142,7 @@ class TestPipelinedDeterminism(unittest.TestCase):
     def test_replay_identical(self):
         results = []
         for _ in range(2):
-            p = _make_planner(threshold=2.0)
+            p = _make_planner()
             seq = []
             for batch in (_concentrated(), _concentrated(), _uniform_exact(), _uniform_exact()):
                 seq.append(_run_step(p, batch))
