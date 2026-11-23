@@ -712,6 +712,22 @@ class LplbPlanner:
             n_mismatch = int((expect_orig != actual_orig).sum())
         in_scope_tok = int(hist[t.in_scope].sum())
 
+        # 4T 根因定性（11-23）：双路径直方图 + 逐 token 入域计数。
+        # ref = 原始 topk_ids 直接 bincount（独立于 count 链）；hist = count 链产物
+        # （含 log2fake 翻译/内核计数）。hdiff≠0 ⇒ count 链 bug；一致且集中 ⇒ 路由塌缩。
+        # pt 逐 token 统计：min==max ⇒ 每 token 确定性地同一入域次数（零涨落实锤）。
+        ref_hist = torch.bincount(
+            topk_ids.reshape(-1).to(torch.int64), minlength=t.n_logical)
+        hist_diff = int((hist.to(torch.int64) - ref_hist).abs().sum())
+        _k = min(6, t.n_logical)
+        _hv, _hi = torch.topk(hist, k=_k)
+        _rv, _ri = torch.topk(ref_hist, k=_k)
+        hist_top = ",".join(f"E{i}:{v}" for i, v in zip(_hi.tolist(), _hv.tolist()))
+        ref_top = ",".join(f"E{i}:{v}" for i, v in zip(_ri.tolist(), _rv.tolist()))
+        pt = t.in_scope[topk_ids.to(torch.int64)].sum(dim=1)
+        pt_min, pt_max = int(pt.min()), int(pt.max())
+        pt_at_min, pt_n = int((pt == pt_min).sum()), int(pt.numel())
+
         d = self._last_debug
         # 入域边的原件分流比例（avail=False 时全为 0.5 兜底值，所见即所得）
         edge_ratio = ratio[t.edge_expert].tolist()
@@ -719,7 +735,7 @@ class LplbPlanner:
         logger.info(
             "[lplb] layer=%s T=%s K=%s | count %.3fms ar %.3fms solve %.3fms map %.3fms total %.3fms | "
             "avail=%s m=%.4f d_max=%.4f resid=%.4f x_M=%.2e | edges=%s in_scope_tok=%s map_mismatch=%s "
-            "ratio=[%s]",
+            "ratio=[%s] | hdiff=%s hist=[%s] ref=[%s] pt=%s..%s(%s/%s)",
             layer_id,
             topk_ids.shape[0],
             topk_ids.shape[1],
@@ -737,6 +753,13 @@ class LplbPlanner:
             in_scope_tok,
             n_mismatch,
             ratio_str,
+            hist_diff,
+            hist_top,
+            ref_top,
+            pt_min,
+            pt_max,
+            pt_at_min,
+            pt_n,
         )
         if n_mismatch > 0:
             logger.warning("[lplb] layer=%s map 分流不精确：%s 条边实际与期望不符", layer_id, n_mismatch)
