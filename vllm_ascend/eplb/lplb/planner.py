@@ -264,6 +264,20 @@ class LplbPlanner:
             self._host_max_ms,
             self._host_n,
         )
+        # debug 同步口径四段（lplb_debug=true 才有数；含设备等待，与生产
+        # 零同步 host 口径分开读，勿混用）
+        if self._time_n:
+            ts = self._time_sum
+            logger.info(
+                "[lplb] dbg-segments: calls=%d count=%.3fms ar=%.3fms solve=%.3fms "
+                "map=%.3fms total=%.3fms (avg, 同步口径)",
+                self._time_n,
+                ts["count"] / self._time_n,
+                ts["ar"] / self._time_n,
+                ts["solve"] / self._time_n,
+                ts["map"] / self._time_n,
+                ts["total"] / self._time_n,
+            )
         self._dump_ratio_once()
 
     def _dump_ratio_once(self) -> None:
