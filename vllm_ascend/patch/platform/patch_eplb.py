@@ -36,6 +36,7 @@ from vllm_ascend.distributed.eplb.eplb_state import (
 )
 from vllm_ascend.distributed.eplb.explicit_transfer import stage_explicit_layer_transfer
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.eplb.core.initial_layout import build_distributed_initial_expert_map
 
 _PATCH_MARKER = "_vllm_ascend_eplb_patch"
 # Old async APIs pass one target layer at a time. Preserve the augmented full
@@ -372,25 +373,10 @@ def _build_distributed_initial_expert_map(
     num_redundant_experts: int,
     ep_size: int | None = None,
 ) -> Sequence[int]:
-    """Spread initial redundant experts across EP ranks."""
+    """Initial physical layout; the EP size comes from the loading call when omitted."""
     if ep_size is None:
         ep_size = EXPERT_MAPPING_EP_SIZE.get()
-    if num_redundant_experts == 0:
-        return list(range(num_routed_experts))
-    num_physical_experts = num_routed_experts + num_redundant_experts
-    if num_routed_experts < 1 or ep_size < 1 or num_physical_experts % ep_size:
-        raise ValueError("Physical experts must be divisible by a positive EP size")
-
-    slots_per_rank = num_physical_experts // ep_size
-    result: list[int] = []
-    primary_begin = 0
-    for rank in range(ep_size):
-        redundant_count = num_redundant_experts // ep_size + (rank < num_redundant_experts % ep_size)
-        primary_end = primary_begin + slots_per_rank - redundant_count
-        result.extend(range(primary_begin, primary_end))
-        result.extend((primary_end + index) % num_routed_experts for index in range(redundant_count))
-        primary_begin = primary_end
-    return result
+    return build_distributed_initial_expert_map(num_routed_experts, num_redundant_experts, ep_size)
 
 
 def _with_expert_mapping_ep_size(original, ep_size_getter):
@@ -465,9 +451,7 @@ def _patch_initial_expert_layout() -> None:
     if not getattr(original_get, _PATCH_MARKER, False):
         routed_experts.get_expert_mapping = _with_expert_mapping_ep_size(
             original_get,
-            lambda self, *_args, **_kwargs: (
-                self.moe_config.ep_size if getattr(self, "_use_v2_model_runner", False) else 1
-            ),
+            lambda self, *_args, **_kwargs: self.moe_config.ep_size,
         )
 
     original_make = routed_experts.make_expert_params_mapping
@@ -479,13 +463,9 @@ def _patch_initial_expert_layout() -> None:
             if not bound.arguments.get("num_redundant_experts", 0):
                 return 1
             model = bound.arguments["model"]
-            ep_sizes = {
-                module.moe_config.ep_size
-                for module in model.modules()
-                if isinstance(module, routed_experts) and getattr(module, "_use_v2_model_runner", False)
-            }
+            ep_sizes = {module.moe_config.ep_size for module in model.modules() if isinstance(module, routed_experts)}
             if len(ep_sizes) > 1:
-                raise RuntimeError("MRV2 redundant expert loading requires one EP size")
+                raise RuntimeError("Redundant expert loading requires one EP size")
             return ep_sizes.pop() if ep_sizes else 1
 
         routed_experts.make_expert_params_mapping = staticmethod(

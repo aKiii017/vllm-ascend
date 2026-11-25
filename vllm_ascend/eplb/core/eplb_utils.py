@@ -23,6 +23,8 @@ import torch
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.expert_map_manager import determine_expert_map
 
+from vllm_ascend.eplb.core.initial_layout import initial_placement_tensor
+
 # Linear EP placement is identical across MoE layers for a given
 # (ep_size, ep_rank, n_experts). Reuse it so construct does not rebuild
 # the map 60+ times.
@@ -53,12 +55,12 @@ def generate_global_placement(n_expert, ep_size, n_redundant, num_shared_experts
     if (n_expert + n_redundant) % ep_size != 0:
         raise ValueError("(n_expert + n_redundant) % ep_size must be 0")
     if num_shared_experts == 0:
-        # Match vLLM's checkpoint-loading physical layout exactly:
-        # [all logical experts, redundant copies of logical experts 0..N].
-        # The flattened position is the global physical expert ID and must
-        # agree with RoutedExperts.make_expert_params_mapping.
-        physical_to_logical = np.concatenate((np.arange(n_expert), np.arange(n_redundant) % n_expert))
-        return torch.tensor(physical_to_logical.reshape(ep_size, -1), dtype=torch.int32)
+        # Same layout the checkpoint loader uses (RoutedExperts.make_expert_params_mapping
+        # reads it through EplbState.build_initial_global_physical_to_logical_map):
+        # originals contiguous per rank, redundant experts spread so that the LPLB
+        # kernel can route through every copy. The flattened position is the global
+        # physical expert ID.
+        return torch.from_numpy(initial_placement_tensor(n_expert, n_redundant, ep_size))
 
     # Shared-expert mix placement has a separate Ascend-only layout.
     all_experts = np.arange(n_expert)

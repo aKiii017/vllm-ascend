@@ -11,9 +11,12 @@ build_npu_view=None → 层不可映射），而均匀分担记账下该病态�
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
+from vllm_ascend.eplb.core.initial_layout import build_distributed_initial_expert_map
 from vllm_ascend.eplb.core.policy.policy_flow_aware import FlowAwareEplb, _edges_mappable
+from vllm_ascend.eplb.lplb.tables import layer_mappable
 
 
 def _ring_dep() -> np.ndarray:
@@ -68,3 +71,37 @@ def test_adoption_keeps_idempotence() -> None:
     o2 = np.array(p.rebalance_experts(torch.from_numpy(o1.copy()),
                                       torch.from_numpy(wl))[-1])
     assert _edges_mappable(o2[0])
+
+
+def _start_dep(num_redundant: int, spread: bool) -> np.ndarray:
+    """64 路由专家 + num_redundant 副本在 EP8 的一层放置。
+
+    spread=False：vLLM 默认放置（副本尾部堆叠在最后几张卡）；spread=True：分散初始放置。
+    """
+    if spread:
+        return np.array(build_distributed_initial_expert_map(64, num_redundant, 8), dtype=np.int64).reshape(8, -1)
+    num_physical = 64 + num_redundant
+    return np.array(
+        [[p % 64 for p in range(r * num_physical // 8, (r + 1) * num_physical // 8)] for r in range(8)],
+        dtype=np.int64,
+    )
+
+
+@pytest.mark.parametrize("num_redundant", [8, 16])
+@pytest.mark.parametrize("spread", [False, True])
+def test_rebalanced_layers_stay_mappable(num_redundant: int, spread: bool) -> None:
+    """冗余 8 / 16：默认放置或分散放置出发，连续 3 个 EPLB 周期后每层边集都可被内核定向（不丢边）。"""
+    dep = _start_dep(num_redundant, spread)
+    g = torch.Generator().manual_seed(11)
+    workload = torch.rand(1, 8, dep.shape[1], generator=g) * 1000 + 1
+    policy = FlowAwareEplb()
+    placement = torch.from_numpy(dep[None].copy())
+    for _ in range(3):
+        placement = np.array(policy.rebalance_experts(placement, workload)[-1])
+        layer = placement[0]
+        counts = np.bincount(layer.reshape(-1), minlength=64)
+        assert counts.min() >= 1 and counts.max() <= 2, "每个专家应保持 1 或 2 个实例"
+        assert layer_mappable(torch.from_numpy(layer), 64, 8), (
+            f"重放置后不可映射：冗余 {num_redundant}，spread={spread}"
+        )
+        placement = torch.from_numpy(placement.copy())

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_ascend.distributed.eplb.eplb_state import EXPERT_MAPPING_EP_SIZE
+from vllm_ascend.eplb.core.eplb_utils import generate_global_placement
+from vllm_ascend.eplb.core.initial_layout import build_distributed_initial_expert_map
 from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.patch.platform.patch_eplb import (
     _build_distributed_initial_expert_map,
@@ -100,3 +102,45 @@ def test_model_weight_mapping_covers_ascend_allocated_replicas():
         expert_id: int(weight_name.split(".")[1]) for _, weight_name, expert_id, shard_id in mapping if shard_id == "w2"
     }
     assert logical_by_physical == {physical: physical % 64 for physical in range(80)}
+
+
+def _kernel_side_degrees(layout: list[list[int]], num_redundant: int) -> tuple[list[int], list[int]]:
+    """按「副本槽 = 副本端」定向后每 rank 的 (出度, 入度)：每 rank 最后几个槽是副本。"""
+    ep_size = len(layout)
+    replicas = num_redundant // ep_size
+    home_of = {expert_id: rank for rank, slots in enumerate(layout) for expert_id in slots[:-replicas]}
+    out_degree, in_degree = [0] * ep_size, [0] * ep_size
+    for rank, slots in enumerate(layout):
+        for expert_id in slots[-replicas:]:
+            out_degree[home_of[expert_id]] += 1
+            in_degree[rank] += 1
+    return out_degree, in_degree
+
+
+def _layout_rows(num_redundant: int) -> list[list[int]]:
+    """初始放置（物理槽 → 逻辑专家的平铺表）按 rank 分行。"""
+    layout = build_distributed_initial_expert_map(64, num_redundant, 8)
+    slots = (64 + num_redundant) // 8
+    return [layout[rank * slots : (rank + 1) * slots] for rank in range(8)]
+
+
+def test_sixteen_replicas_form_two_edges_per_rank() -> None:
+    """冗余 16 / EP8：副本 j 复制 rank r+1+j 的原件 j → 每 rank 出 2 入 2，16 条边内核全接得住。"""
+    layout = _layout_rows(16)
+    assert layout[0] == [0, 1, 2, 3, 4, 5, 6, 7, 8, 17]
+    assert layout[7] == [56, 57, 58, 59, 60, 61, 62, 63, 0, 9]
+    assert _kernel_side_degrees(layout, 16) == ([2] * 8, [2] * 8)
+
+
+def test_eight_replicas_form_a_ring() -> None:
+    """冗余 8 / EP8：每 rank 1 个副本、复制下一 rank 的首个原件 → 每 rank 出 1 入 1。"""
+    layout = _layout_rows(8)
+    assert [slots[-1] for slots in layout] == [8, 16, 24, 32, 40, 48, 56, 0]
+    assert _kernel_side_degrees(layout, 8) == ([1] * 8, [1] * 8)
+
+
+@pytest.mark.parametrize("num_redundant", [8, 16])
+def test_runtime_placement_matches_weight_loading(num_redundant: int) -> None:
+    """初始放置表（运行期路由）与权重加载映射（V1 legacy 路径）逐槽一致。"""
+    placement = generate_global_placement(64, 8, num_redundant, 0)
+    assert placement.reshape(-1).tolist() == build_distributed_initial_expert_map(64, num_redundant, 8)

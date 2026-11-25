@@ -28,10 +28,16 @@ from collections import defaultdict
 import numpy as np
 import torch
 
+from vllm_ascend.eplb.lplb.tables import orient_edges
+
 from .policy_swift_balancer import SwiftBalanceEplb
 
 # 每个 rank 的导出边数：1 条（环语义）。出度 >1 会把边集推向 D=2 模板。
 _EXPORTS_PER_RANK = 1
+# LPLB 求解内核每 rank 单侧（原件端 / 副本端）最多承接的边数（tables.MAX_SIDE_DEG）。
+# 每 rank 副本槽数 ≥2 时环语义无解（总边数 > rank 数），走 D=2：每 rank 恰好导出
+# 副本槽数个最热原件、承接同样多的副本。
+_MAX_SIDE_EDGES = 2
 
 
 def _edges_mappable(cur_layer_deployment: np.ndarray) -> bool:
@@ -60,6 +66,27 @@ def _edges_mappable(cur_layer_deployment: np.ndarray) -> bool:
         degree[a] += 1
         degree[b] += 1
     return bool(degree.max() <= 2)
+
+
+def _edges_fit_kernel(cur_layer_deployment: np.ndarray) -> bool:
+    """边集能否被 LPLB 内核定向：每 rank 出度、入度都不超过内核单侧上限。
+
+    朝向是自由变量（原件端 / 副本端由 orient_edges 定），这里只看无向边集：
+    每 rank 恰好 2 个副本槽、2 个被复制原件时每 rank 关联 4 条边（4-正则），
+    必有欧拉定向（出度 = 入度 = 2）。判定与 tables.reduce_to_mappable 同源，
+    为真即该层启动/重排后不丢边。
+    """
+    num_ranks = cur_layer_deployment.shape[0]
+    seen: dict[int, int] = {}
+    pairs: list[tuple[int, int]] = []
+    for rank in range(num_ranks):
+        for expert_id in cur_layer_deployment[rank]:
+            expert_id = int(expert_id)
+            if expert_id in seen:
+                pairs.append((min(seen[expert_id], rank), max(seen[expert_id], rank)))
+            else:
+                seen[expert_id] = rank
+    return orient_edges(pairs, num_ranks) is not None
 
 
 class FlowAwareEplb(SwiftBalanceEplb):
@@ -126,8 +153,9 @@ class FlowAwareEplb(SwiftBalanceEplb):
         cur_layer_deployment: np.ndarray,
         cur_layer_workload: np.ndarray,
         frozen: set[int] = frozenset(),
+        per_rank: int = _EXPORTS_PER_RANK,
     ) -> list[tuple[int, int, float]]:
-        """每 rank 选 top-1 导出专家（原件热度最高者）。
+        """每 rank 选最热的 per_rank 个导出专家（原件热度降序）。
 
         不按输入表实例数过滤——副本槽全量重分配后输入计数不代表输出状态
         （输入里已复制的专家，其副本槽被释放后同样可导出）。仅 kept 旧边
@@ -137,18 +165,63 @@ class FlowAwareEplb(SwiftBalanceEplb):
         """
         exports: list[tuple[int, int, float]] = []
         for rank in range(self.num_ranks):
-            best: tuple[tuple[float, int], int] | None = None
-            for slot in sorted(home_slots[rank]):
-                expert_id = int(cur_layer_deployment[rank][slot])
-                if expert_id in frozen:
-                    continue
-                key = (-float(cur_layer_workload[expert_id]), expert_id)
-                if best is None or key < best[0]:
-                    best = (key, expert_id)
-            if best is not None:
-                exports.append((rank, best[1], -best[0][0]))
+            ranked = sorted(
+                (
+                    (
+                        -float(cur_layer_workload[int(cur_layer_deployment[rank][slot])]),
+                        int(cur_layer_deployment[rank][slot]),
+                    )
+                    for slot in sorted(home_slots[rank])
+                    if int(cur_layer_deployment[rank][slot]) not in frozen
+                ),
+            )
+            exports.extend((rank, expert_id, -neg_heat) for neg_heat, expert_id in ranked[:per_rank])
         exports.sort(key=lambda x: (-x[2], x[1]))
-        return exports[: self.num_ranks * _EXPORTS_PER_RANK]
+        return exports[: self.num_ranks * per_rank]
+
+    def _assign_full(
+        self,
+        exports: list[tuple[int, int, float]],
+        copy_slots: list[tuple[int, int]],
+        base_loads: np.ndarray,
+    ) -> dict[int, tuple[int, int]]:
+        """D=2 全量落点：每个副本槽都放进一个导出，副本不在原件所在 rank。
+
+        导出按热度降序投入投影负载最低的接收 rank（同负载取 rank 高者，
+        与 _assign_coldward 约定一致）。收尾时若只剩原件所在 rank 有空槽，
+        把一个已落位的导出挪过去、腾出它的槽（见下方 exchange）。
+
+        Returns: assignment: expert_id -> (rank, slot)
+        """
+        loads = base_loads.astype(np.float64).copy()
+        free: dict[int, list[int]] = defaultdict(list)
+        for rank, slot in sorted(copy_slots):
+            free[rank].append(slot)
+        assignment: dict[int, tuple[int, int]] = {}
+        ordered = sorted(exports, key=lambda x: (-x[2], x[1]))
+        pending = []
+        for home, expert_id, heat in ordered:
+            hosts = [rank for rank in free if free[rank] and rank != home]
+            if not hosts:
+                pending.append((home, expert_id, heat))
+                continue
+            rank = min(hosts, key=lambda r: (loads[r], -r))
+            assignment[expert_id] = (rank, free[rank].pop(0))
+            loads[rank] += heat / 2.0
+            loads[home] -= heat / 2.0
+        home_of = {expert_id: home for home, expert_id, _ in ordered}
+        for home, expert_id, heat in pending:
+            # 空槽只剩 home 上的：挑一个落点和原件都不在 home 的已落位导出对调
+            moved_id = next(eid for eid, (rank, _) in assignment.items() if rank != home and home_of[eid] != home)
+            rank, slot = assignment.pop(moved_id)
+            moved_heat = next(heat_ for _, eid, heat_ in ordered if eid == moved_id)
+            assignment[moved_id] = (home, free[home].pop(0))
+            assignment[expert_id] = (rank, slot)
+            loads[home] += moved_heat / 2.0 - heat / 2.0
+            loads[home_of[moved_id]] -= moved_heat / 2.0
+            loads[rank] += heat / 2.0
+            loads[home_of[expert_id]] -= heat / 2.0
+        return assignment
 
     def _assign_coldward(
         self,
@@ -336,24 +409,48 @@ class FlowAwareEplb(SwiftBalanceEplb):
             )
 
         while need():
-            donor = max((r for r in homes if len(homes[r]) > target), key=lambda r: len(homes[r]))
-            receiver = min((r for r in homes if len(homes[r]) < target), key=lambda r: len(homes[r]))
-            # 只迁单实例专家：迁移已复制专家会让其边/静态绑定中途翻转（出口
-            # 信用漂移、甚至同 rank 双实例）；同 rank 已有实例的也排除
-            on_receiver = {int(dep[receiver][s]) for s in range(self.num_experts_per_rank)}
-            movable = [
-                s
-                for s in homes[donor]
-                if counts[int(dep[donor][s])] == 1 and int(dep[donor][s]) not in on_receiver
-            ]
-            dest = next((c for c in copies if c[0] == receiver), None)
-            if not movable or dest is None:
+            # 接收方按原件数升序、出让方按原件数降序，找第一对能迁的：原件最多的出让方
+            # 未必有可迁专家（尾部堆叠的默认表里，它的单实例原件恰好都在接收方上）
+            receivers = sorted((r for r in homes if len(homes[r]) < target), key=lambda r: (len(homes[r]), r))
+            donors = sorted((r for r in homes if len(homes[r]) > target), key=lambda r: (-len(homes[r]), r))
+
+            def candidates(donor, receiver, on_receiver) -> list[tuple[int, tuple[int, int] | None, bool]]:
+                """出让方给接收方的候选：(出让方原件槽, 接收方副本槽, 是否只换记账)。"""
+                out = []
+                for slot in homes[donor]:
+                    expert_id = int(dep[donor][slot])
+                    if counts[expert_id] == 1 and expert_id not in on_receiver:
+                        # 单实例原件：真迁移到接收方的副本槽。已复制专家真迁移会让它的
+                        # 边/静态绑定中途翻转（出口信用漂移、甚至同 rank 双实例）；
+                        # 接收方已有实例的也排除
+                        out.append((slot, None, False))
+                    elif counts[expert_id] == 2 and (receiver, on_receiver.get(expert_id)) in copies:
+                        # 已复制原件在接收方恰有副本：接收方的副本槽升格为原件槽、出让方
+                        # 的槽转为副本槽，实例不动
+                        out.append((slot, (receiver, on_receiver[expert_id]), True))
+                return out
+
+            step = None
+            for receiver in receivers:
+                on_receiver = {int(dep[receiver][s]): s for s in range(self.num_experts_per_rank)}
+                for donor in donors:
+                    found = candidates(donor, receiver, on_receiver)
+                    if found:
+                        step = (donor, receiver, found)
+                        break
+                if step is not None:
+                    break
+            if step is None:
                 break  # 无可迁专家/无副本槽可升格，放弃归一（结构退化为 D=2 层兜底）
-            moved_slot = min(
-                movable, key=lambda s: (float(cur_layer_workload[int(dep[donor][s])]), s)
+            donor, receiver, found = step
+            bookkeeping_only = any(item[2] for item in found)  # 不动实例的优先
+            found = [item for item in found if item[2] == bookkeeping_only]
+            moved_slot, dest, _ = min(
+                found, key=lambda item: (float(cur_layer_workload[int(dep[donor][item[0]])]), item[0])
             )
-            expert_id = int(dep[donor][moved_slot])
-            dep[receiver][dest[1]] = expert_id
+            if dest is None:
+                dest = next(c for c in copies if c[0] == receiver)
+                dep[receiver][dest[1]] = int(dep[donor][moved_slot])
             homes[donor].remove(moved_slot)
             homes[receiver].append(dest[1])
             copies.remove(dest)
@@ -361,9 +458,15 @@ class FlowAwareEplb(SwiftBalanceEplb):
         return dep, homes, copies
 
     def _flowaware_layer(
-        self, cur_layer_deployment: np.ndarray, cur_layer_workload: np.ndarray
+        self,
+        cur_layer_deployment: np.ndarray,
+        cur_layer_workload: np.ndarray,
+        replicas_per_rank: int = _EXPORTS_PER_RANK,
     ) -> tuple[np.ndarray, float]:
-        """单层环语义重放置：结构归一 + 冷向冗余分配 + 钉住 swap 深度均衡。
+        """单层重放置：结构归一 + 冷向冗余分配 + 钉住 swap 深度均衡。
+
+        每 rank 1 个副本槽时为环语义（每 rank 1 导出，无向度 ≤2，内核 D=1 模板）；
+        ≥2 时走 D=2：每 rank 导出 replicas_per_rank 个最热原件，全部副本槽重分配。
 
         Returns: (new_deployment, 新表均匀分担记账下的 最大/平均 rank 负载比)
         """
@@ -373,10 +476,13 @@ class FlowAwareEplb(SwiftBalanceEplb):
         )
         base_loads, per_inst = self._instance_loads(base_dep, cur_layer_workload)
 
-        exports = self._select_exports(home_slots, base_dep, cur_layer_workload)
-        assignment = self._assign_coldward(
-            exports, copy_slots, base_loads, base_dep, cur_layer_workload
+        exports = self._select_exports(
+            home_slots, base_dep, cur_layer_workload, per_rank=max(replicas_per_rank, _EXPORTS_PER_RANK)
         )
+        if replicas_per_rank > _EXPORTS_PER_RANK:
+            assignment = self._assign_full(exports, copy_slots, base_loads)
+        else:
+            assignment = self._assign_coldward(exports, copy_slots, base_loads, base_dep, cur_layer_workload)
 
         new_deployment = base_dep.copy()
         used: set[tuple[int, int]] = set()
@@ -423,16 +529,25 @@ class FlowAwareEplb(SwiftBalanceEplb):
         layer_initial_imbalance = self.calculate_imbalance(placement, layer_workloads)
         new_deployment = placement.copy()
 
+        # 每 rank 副本槽数 = 冗余专家数 / rank 数（冗余 8 → 1，冗余 16 → 2）
+        replicas_per_rank = (self.num_ranks * self.num_experts_per_rank - self.num_original_experts) // self.num_ranks
+        fits = _edges_mappable if replicas_per_rank <= _EXPORTS_PER_RANK else _edges_fit_kernel
         for layer in range(self.num_layers):
-            if layer_initial_imbalance[layer] < self.imbalance_threshold:
+            # 边集不可映射的层不看均衡门限：均匀分担记账下丢掉的副本仍分走一半
+            # 热度，这种层常"显得"均衡，按门限跳过等于放着丢边不修。
+            if layer_initial_imbalance[layer] < self.imbalance_threshold and fits(placement[layer]):
                 continue
-            new_layer, after_imbalance = self._flowaware_layer(placement[layer], layer_workloads[layer])
+            new_layer, after_imbalance = self._flowaware_layer(
+                placement[layer], layer_workloads[layer], replicas_per_rank
+            )
             # 采用判据 = 均衡改善 或 结构修复优先：初始放置边集不可映射
             # （平行边超限，均匀分担记账下它反而常"显得"均衡——死副本白分
             # 走一半热度，而真实路由全走原件，2026-11-16 S2 排查 L11 实录）
             # 时无条件采用修复版，通道可映射性不被均衡微降否决。
-            if after_imbalance < layer_initial_imbalance[layer] or (
-                not _edges_mappable(placement[layer]) and _edges_mappable(new_layer)
+            # D=2 层（副本槽 ≥2）还要求新表的边集能被内核定向（每 rank 出度、入度
+            # 都不超过单侧上限，朝向由 orient_edges 定），否则 LPLB 建表时会丢边。
+            if _edges_fit_kernel(new_layer) and (
+                after_imbalance < layer_initial_imbalance[layer] or (not fits(placement[layer]) and fits(new_layer))
             ):
                 new_deployment[layer] = new_layer
 
