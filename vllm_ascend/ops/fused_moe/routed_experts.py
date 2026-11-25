@@ -46,6 +46,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import (
     get_moe_comm_method,
 )
 from vllm_ascend.ops.fused_moe.moe_utils import get_moe_num_logical_experts
+from vllm_ascend.ops.fused_moe.route_probe import route_probe_record, route_probe_slot_check
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ, maybe_trans_nz
 
@@ -657,6 +658,16 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             router_logits=router_logits,
             input_ids=input_ids,
         )
+        if not _EXTRA_CTX.in_profile_run:
+            route_probe_record(
+                self.layer_name,
+                hidden_states,
+                router_logits,
+                topk_weights,
+                topk_ids,
+                input_ids,
+            )
+            route_probe_slot_check(self, self.layer_name)
         if self.log2phy is not None:
             if self._lplb_enabled:
                 # LPLB：逻辑 id 经 LP 动态分流（count→solve→map）；

@@ -87,6 +87,19 @@ env_variables: dict[str, Callable[[], Any]] = {
     # (safe for Ascend 910B/A3). Set to a positive value to override when
     # auto-detection is unavailable or for debugging UB overflow issues.
     "VLLM_ASCEND_ROPE_UB_SIZE_KB": lambda: int(os.getenv("VLLM_ASCEND_ROPE_UB_SIZE_KB") or 0),
+    # Debug only: output directory for the routing diagnostic probe. When unset the
+    # probe is disabled and costs one os.getenv per worker. Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_DIR": lambda: os.getenv("VLLM_ASCEND_ROUTE_PROBE_DIR", None),
+    # Debug only: tokens dumped per layer by the routing probe. Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_TOKENS": lambda: int(os.getenv("VLLM_ASCEND_ROUTE_PROBE_TOKENS") or 64),
+    # Debug only: forward steps recorded per layer by the routing probe. Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_STEPS": lambda: int(os.getenv("VLLM_ASCEND_ROUTE_PROBE_STEPS") or 2),
+    # Debug only: comma-separated model layer indices the routing probe records
+    # (default: every MoE layer). Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_LAYERS": lambda: os.getenv("VLLM_ASCEND_ROUTE_PROBE_LAYERS", ""),
+    # Debug only: when 1, the routing probe logs per-slot expert weight statistics once
+    # per layer on every rank. Not sensitive.
+    "VLLM_ASCEND_ROUTE_PROBE_SLOT_CHECK": lambda: int(os.getenv("VLLM_ASCEND_ROUTE_PROBE_SLOT_CHECK") or 0),
 }
 
 # end-env-vars-definition
