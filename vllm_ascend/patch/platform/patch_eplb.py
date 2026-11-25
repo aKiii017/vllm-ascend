@@ -406,6 +406,52 @@ def _with_expert_mapping_ep_size(original, ep_size_getter):
     return wrapped
 
 
+def _allocated_redundant_experts(model, num_experts, routed_experts) -> int:
+    """Return the redundant expert count shared by the routed expert layers.
+
+    Ascend EPLB allocates redundant expert slots in the FusedMoE factory without
+    the model knowing, so legacy mapping callers pass ``0``. Returns ``0`` when
+    the layers do not describe the same experts as the mapping: mixed placement
+    adds shared expert slots that the upstream mapping cannot place.
+    """
+    counts = set()
+    for module in model.modules():
+        if not isinstance(module, routed_experts):
+            continue
+        moe_config = module.moe_config
+        logical_experts = moe_config.num_logical_experts + module.expert_map_manager.num_fused_shared_experts
+        if getattr(module, "mix_placement", False) or logical_experts != num_experts:
+            return 0
+        counts.add(moe_config.num_experts - moe_config.num_logical_experts)
+    return counts.pop() if len(counts) == 1 else 0
+
+
+def _with_allocated_redundant_experts(original, routed_experts):
+    """Place Ascend-allocated redundant expert slots in the legacy mapping.
+
+    Without this, models that hand-roll ``load_weights`` only map the original
+    experts and leave the redundant slots uninitialized.
+    """
+    make_signature = signature(original)
+
+    @wraps(original)
+    def wrapped(*args, **kwargs):
+        bound = make_signature.bind(*args, **kwargs)
+        if not bound.arguments.get("num_redundant_experts", 0):
+            allocated = _allocated_redundant_experts(
+                bound.arguments["model"],
+                bound.arguments["num_experts"],
+                routed_experts,
+            )
+            if allocated:
+                logger.info("Placing %d Ascend-allocated redundant experts.", allocated)
+                bound.arguments["num_redundant_experts"] = allocated
+        return original(*bound.args, **bound.kwargs)
+
+    setattr(wrapped, _PATCH_MARKER, True)
+    return wrapped
+
+
 def _patch_initial_expert_layout() -> None:
     build_map = _eplb_state.EplbState.build_initial_global_physical_to_logical_map
     if "ep_size" in signature(build_map).parameters:
@@ -443,7 +489,10 @@ def _patch_initial_expert_layout() -> None:
             return ep_sizes.pop() if ep_sizes else 1
 
         routed_experts.make_expert_params_mapping = staticmethod(
-            _with_expert_mapping_ep_size(original_make, model_ep_size)
+            _with_allocated_redundant_experts(
+                _with_expert_mapping_ep_size(original_make, model_ep_size),
+                routed_experts,
+            )
         )
 
 

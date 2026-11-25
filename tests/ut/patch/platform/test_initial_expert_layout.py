@@ -6,8 +6,10 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_ascend.distributed.eplb.eplb_state import EXPERT_MAPPING_EP_SIZE
+from vllm_ascend.patch.platform import patch_eplb
 from vllm_ascend.patch.platform.patch_eplb import (
     _build_distributed_initial_expert_map,
+    _with_allocated_redundant_experts,
     _with_expert_mapping_ep_size,
 )
 
@@ -44,3 +46,57 @@ def test_weight_mapping_ep_size_is_scoped_to_the_call():
     assert wrapped(v2) == 4
     assert wrapped(v1) == 1
     assert EXPERT_MAPPING_EP_SIZE.get() == 1
+
+
+class _Experts:
+    def __init__(self, num_experts, num_logical_experts, fused_shared=0, mix_placement=False):
+        self.moe_config = SimpleNamespace(num_experts=num_experts, num_logical_experts=num_logical_experts)
+        self.expert_map_manager = SimpleNamespace(num_fused_shared_experts=fused_shared)
+        self.mix_placement = mix_placement
+
+
+def _model(*layers):
+    return SimpleNamespace(modules=lambda: [SimpleNamespace(), *layers], named_parameters=lambda: [])
+
+
+def _requested_redundancy(routed_experts):
+    return _with_allocated_redundant_experts(
+        lambda model, num_experts, num_redundant_experts=0: num_redundant_experts,
+        routed_experts,
+    )
+
+
+def test_weight_mapping_places_ascend_allocated_replicas():
+    make = _requested_redundancy(_Experts)
+    model = _model(_Experts(80, 64), _Experts(80, 64))
+    assert make(model, 64) == 16
+    assert make(model, num_experts=64, num_redundant_experts=8) == 8
+
+
+@pytest.mark.parametrize(
+    "layers",
+    [
+        [_Experts(64, 64)],
+        [_Experts(80, 64, mix_placement=True)],
+        [_Experts(80, 64), _Experts(72, 64)],
+        [_Experts(80, 64, fused_shared=2)],
+    ],
+    ids=["no_replicas", "mixed_placement", "layers_disagree", "mapping_differs"],
+)
+def test_weight_mapping_keeps_the_requested_redundancy(layers):
+    assert _requested_redundancy(_Experts)(_model(*layers), 64) == 0
+
+
+def test_model_weight_mapping_covers_ascend_allocated_replicas():
+    """Legacy ``load_weights`` call the class attribute patched at import time."""
+    routed_experts = patch_eplb._routed_experts.RoutedExperts
+    layer = object.__new__(routed_experts)
+    for name, value in vars(_Experts(80, 64)).items():
+        object.__setattr__(layer, name, value)
+
+    mapping = routed_experts.make_expert_params_mapping(_model(layer), "gate_proj", "down_proj", "up_proj", 64)
+
+    logical_by_physical = {
+        expert_id: int(weight_name.split(".")[1]) for _, weight_name, expert_id, shard_id in mapping if shard_id == "w2"
+    }
+    assert logical_by_physical == {physical: physical % 64 for physical in range(80)}
