@@ -27,7 +27,11 @@ import logging
 import torch
 
 from vllm_ascend.eplb.lplb.planner import LplbPlanner
-from vllm_ascend.eplb.lplb.tables import build_layer_tables, reduce_to_mappable
+from vllm_ascend.eplb.lplb.tables import (
+    build_layer_tables,
+    reduce_to_mappable,
+    slots_per_rank_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +104,8 @@ def presolve_layer(
         reduced_map, n_dropped, n_total = reduce_to_mappable(
             global_expert_map, log2phy, heat_t
         )
-        tables = build_layer_tables(reduced_map, log2phy)
+        # 每卡槽数必须取自丢边前的表：丢边会抹掉 rank 0 的格子，丢后再数偏小
+        tables = build_layer_tables(reduced_map, log2phy, slots_per_rank_of(global_expert_map))
         if heat_t is not None and tables.n_edges > 0:
             ratio_static, avail, _ = LplbPlanner._solve_lp(
                 tables, heat_t, dikin_iters

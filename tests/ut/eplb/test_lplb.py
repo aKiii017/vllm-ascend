@@ -30,7 +30,13 @@ from scipy.optimize import linprog
 
 from vllm_ascend.eplb.lplb import planner as planner_mod
 from vllm_ascend.eplb.lplb.planner import LplbPlanner
-from vllm_ascend.eplb.lplb.tables import FALLBACK_RATIO, LayerTables, build_layer_tables
+from vllm_ascend.eplb.lplb.presolve import presolve_layer
+from vllm_ascend.eplb.lplb.tables import (
+    FALLBACK_RATIO,
+    LayerTables,
+    build_layer_tables,
+    reduce_to_mappable,
+)
 
 
 def _placement_to_global_map(rank_slots: list[list[int]], n_logical: int) -> torch.Tensor:
@@ -76,6 +82,24 @@ def _pdf_case():
         placed = [(r, int(global_map[r, e])) for r in range(4) if global_map[r, e] != -1]
         phys = sorted(r * 10 + s for r, s in placed)
         log2phy[e] = phys[0 % len(phys)]
+    return global_map, log2phy
+
+
+def _redundancy16_wrap_case(bound_parity: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """8 rank / 64 逻辑专家 / 每卡 10 槽、冗余 16：物理槽 p 放逻辑专家 p % 64。
+
+    rank 0-5 放原件，rank 6 放 e0-e5 的副本，rank 7 放 e6-e15 的副本
+    （2026-11-25 dbg8 臂 C 的放置）。bound_parity = 静态绑定落在副本上的那类
+    专家的奇偶（偶数 rank 视角为 1，奇数 rank 视角为 0），其余专家绑定原件。
+    """
+    ep_size, slots_per_rank, n_logical = 8, 10, 64
+    rank_slots = [[(r * slots_per_rank + s) % n_logical for s in range(slots_per_rank)] for r in range(ep_size)]
+    global_map = _placement_to_global_map(rank_slots, n_logical)
+    log2phy = torch.zeros(n_logical, dtype=torch.int32)
+    for e in range(n_logical):
+        placed = [(r, int(global_map[r, e])) for r in range(ep_size) if global_map[r, e] != -1]
+        phys = sorted(r * slots_per_rank + s for r, s in placed)
+        log2phy[e] = phys[(e % 2 == bound_parity) % len(phys)]
     return global_map, log2phy
 
 
@@ -136,6 +160,113 @@ class TestBuildLayerTables(unittest.TestCase):
         # 约定全局物理 id 较小者为原件 → 17 < 31，原件在 rank1
         self.assertEqual(int(t.phy_orig[19]), 17)
         self.assertEqual(int(t.phy_copy[19]), 31)
+
+
+class TestDroppedEdgePhysicalIds(unittest.TestCase):
+    """回归（2026-11-25 dbg8 臂 C）：每卡槽数不能从丢边后的放置表数出来。
+
+    该放置 16 条边不可定向（rank 0 占 10 条），reduce_to_mappable 丢 8 条。抹掉的
+    若是 rank 0 上的原件，rank 0 行只剩 7 格；每卡槽数若从丢边后的表数出（7 而非
+    10），rank ≥ 1 上实例的物理 id 全错，被分流的 token 落到别的专家上。
+    """
+
+    SLOTS_PER_RANK = 10
+    N_DROPPED = 8
+    KEPT_EDGES = [2, 3, 4, 5, 12, 13, 14, 15]  # 热度同权时的确定性抽取结果
+    DIKIN_ITERS = 5
+    BOUND_PARITIES = (0, 1)  # 奇数 rank 视角 / 偶数 rank 视角
+    REDIRECT_TOKENS = 2048  # 每专家约 190 个 token，入域边的两个实例都会被分到
+
+    @staticmethod
+    def _true_instances(global_map: torch.Tensor, slots_per_rank: int) -> list[list[int]]:
+        """逻辑专家 → 其全部实例的全局物理 id（rank × 每卡槽数 + 槽号）。"""
+        ep_size, n_logical = global_map.shape
+        return [
+            sorted(r * slots_per_rank + int(global_map[r, e]) for r in range(ep_size) if global_map[r, e] != -1)
+            for e in range(n_logical)
+        ]
+
+    @staticmethod
+    def _planner_for(global_map: torch.Tensor, log2phy: torch.Tensor) -> LplbPlanner:
+        cfg = SimpleNamespace(
+            lplb_min_tokens=0,
+            lplb_dikin_iters=TestDroppedEdgePhysicalIds.DIKIN_ITERS,
+            lplb_debug=False,
+            lplb_use_npu_solve=False,
+            lplb_use_npu_count_map=False,
+        )
+        planner = LplbPlanner(cfg)
+        layer = SimpleNamespace(
+            global_expert_map=global_map,
+            log2phy=log2phy.clone(),
+            get_log2phy_map=lambda: log2phy.clone(),
+        )
+        planner.build_all_layers([layer])
+        return planner
+
+    def _assert_true_physical_ids(self, t: LayerTables, global_map: torch.Tensor) -> None:
+        self.assertEqual(t.edge_expert.tolist(), self.KEPT_EDGES)
+        true = self._true_instances(global_map, self.SLOTS_PER_RANK)
+        for e in self.KEPT_EDGES:
+            self.assertEqual(sorted([int(t.phy_orig[e]), int(t.phy_copy[e])]), true[e], f"e{e} 的物理 id")
+
+    def test_dropping_erases_rank0_slots(self):
+        """用例前提：丢边抹掉了 rank 0 的原件，否则本类测不到这个回归。"""
+        for bound_parity in self.BOUND_PARITIES:
+            with self.subTest(bound_parity=bound_parity):
+                global_map, log2phy = _redundancy16_wrap_case(bound_parity)
+                reduced, n_dropped, _ = reduce_to_mappable(global_map, log2phy)
+                self.assertEqual(n_dropped, self.N_DROPPED)
+                self.assertLess(int((reduced[0] != -1).sum()), self.SLOTS_PER_RANK)
+
+    def test_planner_tables_keep_true_physical_ids(self):
+        """主进程重建（init 时的全量路径）。"""
+        for bound_parity in self.BOUND_PARITIES:
+            with self.subTest(bound_parity=bound_parity):
+                global_map, log2phy = _redundancy16_wrap_case(bound_parity)
+                planner = self._planner_for(global_map, log2phy)
+                self._assert_true_physical_ids(planner.tables[0], global_map)
+
+    def test_presolve_tables_keep_true_physical_ids(self):
+        """worker 子进程预解（presolve_layer）。"""
+        for bound_parity in self.BOUND_PARITIES:
+            with self.subTest(bound_parity=bound_parity):
+                global_map, log2phy = _redundancy16_wrap_case(bound_parity)
+                presolved = presolve_layer(global_map, log2phy, torch.ones(global_map.shape[1]), self.DIKIN_ITERS)
+                self.assertIsNotNone(presolved)
+                self.assertEqual(presolved["n_dropped"], self.N_DROPPED)
+                self._assert_true_physical_ids(presolved["tables"], global_map)
+
+    def test_redirect_lands_on_own_instances(self):
+        """端到端：分流的每个物理 id 都是对应逻辑专家自己的实例。
+
+        覆盖带热度重建的两条路径：主进程全量重建、注入 worker 预解成品。
+        """
+        for bound_parity in self.BOUND_PARITIES:
+            global_map, log2phy = _redundancy16_wrap_case(bound_parity)
+            n_logical = global_map.shape[1]
+            heat = torch.ones(n_logical)
+            presolved = presolve_layer(global_map, log2phy, heat, self.DIKIN_ITERS)
+            true = self._true_instances(global_map, self.SLOTS_PER_RANK)
+            for path in ("main", "presolved"):
+                with self.subTest(bound_parity=bound_parity, path=path):
+                    planner = self._planner_for(global_map, log2phy)
+                    planner.update_layer_tables(
+                        0,
+                        global_map,
+                        log2phy.clone(),
+                        heat=heat,
+                        presolved=presolved if path == "presolved" else None,
+                    )
+                    torch.manual_seed(20261125)
+                    topk_ids = torch.randint(0, n_logical, (self.REDIRECT_TOKENS, 6))
+                    out = planner.redirect(0, topk_ids, False, None)
+                    self.assertIsNotNone(out)
+                    for logical, physical in zip(topk_ids.reshape(-1).tolist(), out.reshape(-1).tolist()):
+                        self.assertIn(physical, true[logical], f"e{logical} 落到物理 {physical}")
+                    hit = set(out.reshape(-1).tolist())
+                    for e in self.KEPT_EDGES:
+                        self.assertTrue(set(true[e]) <= hit, f"e{e} 的两个实例都应有 token")
 
 
 class TestSolve(unittest.TestCase):

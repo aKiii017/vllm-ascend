@@ -52,6 +52,7 @@ from vllm_ascend.eplb.lplb.tables import (
     LayerTables,
     build_layer_tables,
     reduce_to_mappable,
+    slots_per_rank_of,
 )
 
 # Dikin 迭代常数（§4.2，更新形式与 minilp.cu 对齐：d = x∘g 乘性更新）
@@ -411,6 +412,8 @@ class LplbPlanner:
                         layer_id, n_dropped, n_total,
                     )
         if tables is None:
+            # 每卡槽数必须取自丢边前的表：丢边会抹掉 rank 0 的格子，丢后再数偏小
+            slots_per_rank = slots_per_rank_of(global_expert_map)
             reduced_map, n_dropped, n_total = (
                 reduce_to_mappable(global_expert_map, log2phy, heat) if log2phy is not None
                 else (global_expert_map, 0, 0)
@@ -422,7 +425,7 @@ class LplbPlanner:
                     layer_id, n_dropped, n_total,
                 )
                 global_expert_map = reduced_map
-            tables = build_layer_tables(global_expert_map, log2phy)
+            tables = build_layer_tables(global_expert_map, log2phy, slots_per_rank)
             # 静态表预解：周期热度在该放置下的最优分流比例（分钟级事件，CPU 求解
             # ~10ms/层）。LPLB_ASCEND_MODE_FILE=static 时 redirect 直接复用，跳过
             # 逐步 solve 与热度 AR（三臂 ABA 的"静态表"臂）。

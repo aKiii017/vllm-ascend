@@ -77,22 +77,37 @@ class LayerTables:
         return LayerTables(**moved)
 
 
+def slots_per_rank_of(global_expert_map: torch.Tensor) -> int:
+    """每卡槽数：完整放置表 rank 0 行的已放置格数。
+
+    只能传丢边前的放置表。reduce_to_mappable 抹掉 rank 0 的格子后数出来偏小，
+    物理 id（rank × 每卡槽数 + 槽号）随之全错。
+    """
+    return int((global_expert_map[0] != -1).sum().item())
+
+
 def build_layer_tables(
     global_expert_map: torch.Tensor,
     log2phy_static: torch.Tensor,
+    slots_per_rank: int | None = None,
 ) -> LayerTables:
     """由逐层全局放置表构建边缘表。
 
     Args:
         global_expert_map: [ep_size, n_logical] int，值为逻辑专家在该 rank 的
-            局部槽位号，未放置为 -1（即 init_eplb_config 的 global_expert_map）。
+            局部槽位号，未放置为 -1（即 init_eplb_config 的 global_expert_map，
+            或 reduce_to_mappable 丢边后的表）。
         log2phy_static: [n_logical] int32，该层当前 log2phy（本 rank 的静态绑定），
             用于非入域专家的映射，保证 LPLB 开启时对出域专家行为与原路径一致。
+        slots_per_rank: 每卡槽数，取自丢边前的放置表（slots_per_rank_of）。
+            传丢边后的表时必须显式给出：缺省按本表 rank 0 行数出，丢边抹掉
+            rank 0 的格子后会偏小。
     """
     global_expert_map = global_expert_map.to(torch.int64).cpu()
     log2phy_static = log2phy_static.to(torch.int32).cpu()
     ep_size, n_logical = global_expert_map.shape
-    slots_per_rank = int((global_expert_map[0] != -1).sum().item())
+    if slots_per_rank is None:
+        slots_per_rank = slots_per_rank_of(global_expert_map)
 
     # 逐逻辑专家收集物理实例 (rank, slot)
     placed = global_expert_map != -1  # [R, n_logical]
@@ -347,7 +362,7 @@ def reduce_to_mappable(
     m = global_expert_map.to(torch.int64).cpu().clone()
     ep_size, n_logical = m.shape
     log2phy = log2phy_static.to(torch.int64).cpu()
-    slots_per_rank = int((global_expert_map[0] != -1).sum().item())
+    slots_per_rank = slots_per_rank_of(global_expert_map)
     weight = (
         heat.detach().cpu().float().flatten()[:n_logical]
         if heat is not None
