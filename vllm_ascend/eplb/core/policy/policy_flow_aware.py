@@ -443,7 +443,9 @@ class FlowAwareEplb(SwiftBalanceEplb):
             if step is None:
                 break  # 无可迁专家/无副本槽可升格，放弃归一（结构退化为 D=2 层兜底）
             donor, receiver, found = step
-            bookkeeping_only = any(item[2] for item in found)  # 不动实例的优先
+            # 这一对能真迁移就真迁移（重排后的均衡更好）；出让方没有可迁的单实例原件时才只换记账
+            # （尾部堆叠的默认表：原件最多的 rank 全是带副本的）
+            bookkeeping_only = not any(not item[2] for item in found)
             found = [item for item in found if item[2] == bookkeeping_only]
             moved_slot, dest, _ = min(
                 found, key=lambda item: (float(cur_layer_workload[int(dep[donor][item[0]])]), item[0])

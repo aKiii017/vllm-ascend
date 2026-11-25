@@ -105,3 +105,23 @@ def test_rebalanced_layers_stay_mappable(num_redundant: int, spread: bool) -> No
             f"重放置后不可映射：冗余 {num_redundant}，spread={spread}"
         )
         placement = torch.from_numpy(placement.copy())
+
+
+def test_normalization_moves_a_movable_original_before_relabeling() -> None:
+    """出让方同时有可迁的单实例原件、和接收方上恰有副本的已复制原件时，先真迁移。
+
+    只换记账（接收方的副本槽升格为原件槽）会改变后面的导出选择：合成热度下重排后的
+    账面不均衡 1.208，真迁移是 1.073。
+    """
+    policy = FlowAwareEplb()
+    policy.num_original_experts, policy.num_ranks, policy.num_experts_per_rank = 64, 8, 10
+    dep = _start_dep(16, True)
+    home_slots, copy_slots = policy._split_home_and_copy_slots(dep)
+    assert [len(home_slots[r]) for r in range(8)] == [10, 9, 8, 8, 8, 8, 7, 6], "rank 主序首现口径下原件数不均"
+    new_dep, homes, _ = policy._normalize_home_counts(dep.copy(), torch.ones(64), home_slots, copy_slots)
+    assert sorted(len(homes[r]) for r in range(8)) == [8] * 8
+    # 接收方（rank 7）的原件数最少、且它的副本槽里恰有出让方已复制原件的副本。应真迁移：rank 7 上出现
+    # rank 0 / rank 1 迁出的单实例原件；只换记账则实例都不动
+    arrived = set(new_dep[7].tolist()) - set(dep[7].tolist())
+    assert arrived == {2, 10}, f"应真迁移，而不是把 rank 7 的副本槽升格为原件槽（rank 7 新出现的专家：{arrived}）"
+    assert np.bincount(dep.reshape(-1), minlength=64)[[2, 10]].tolist() == [1, 1]
