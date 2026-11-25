@@ -25,16 +25,19 @@
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 from scipy.optimize import linprog
 
 from vllm_ascend.eplb.lplb import planner as planner_mod
+from vllm_ascend.eplb.lplb import tables
 from vllm_ascend.eplb.lplb.planner import LplbPlanner
 from vllm_ascend.eplb.lplb.presolve import presolve_layer
 from vllm_ascend.eplb.lplb.tables import (
     FALLBACK_RATIO,
     LayerTables,
     build_layer_tables,
+    orient_edges,
     reduce_to_mappable,
 )
 
@@ -532,3 +535,61 @@ class TestStaticMode(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _oriented_degrees(pairs: list[tuple[int, int]], flips: list[int]) -> tuple[list[int], list[int]]:
+    """定向后 8 个 rank 的 (出度, 入度)：flip=1 表示第 k 条边交换朝向。"""
+    out_degree, in_degree = [0] * 8, [0] * 8
+    for (a, b), flip in zip(pairs, flips):
+        origin, copy = (b, a) if flip else (a, b)
+        out_degree[origin] += 1
+        in_degree[copy] += 1
+    return out_degree, in_degree
+
+
+def test_orient_edges_exact_above_exhaustive_limit() -> None:
+    """冗余 16 / EP8 的 16 条边超出穷举上限：仍须给出每 rank 出入度 ≤ 2 的定向，且结果确定。"""
+    pairs = [(min(r, (r + 1 + j) % 8), max(r, (r + 1 + j) % 8)) for r in range(8) for j in range(2)]
+    flips = orient_edges(pairs, 8)
+    assert flips is not None and len(flips) == len(pairs)
+    out_degree, in_degree = _oriented_degrees(pairs, flips)
+    assert max(out_degree) <= 2 and max(in_degree) <= 2
+    assert orient_edges(pairs, 8) == flips
+
+
+def test_orient_edges_rejects_overloaded_rank_above_limit() -> None:
+    """rank 0 挂 5 条边（超过两侧额度之和 4），边数 16 > 穷举上限 → 判不可行。"""
+    pairs = [(0, k) for k in range(1, 6)] + [
+        (1, 2),
+        (3, 4),
+        (5, 6),
+        (1, 3),
+        (2, 4),
+        (3, 5),
+        (4, 6),
+        (5, 7),
+        (6, 7),
+        (2, 6),
+        (1, 7),
+    ]
+    assert len(pairs) == 16
+    assert orient_edges(pairs, 8) is None
+
+
+def test_orient_edges_search_agrees_with_exhaustive(monkeypatch) -> None:
+    """把穷举上限压到 4，让同一批随机边集改走带记忆搜索：可行性判定与穷举一致，解可行。"""
+    rng = np.random.default_rng(0)
+    instances = []
+    for _ in range(60):
+        n = int(rng.integers(5, 13))
+        pairs = [(min(int(a), int(b)), max(int(a), int(b))) for a, b in rng.integers(0, 8, size=(n, 2)) if a != b]
+        instances.append(pairs)
+    exhaustive = [orient_edges(pairs, 8) is not None for pairs in instances]
+    assert any(exhaustible is False for exhaustible in exhaustive), "样本里应含有不可行实例"
+    monkeypatch.setattr(tables, "_EXHAUSTIVE_MAX_EDGES", 4)
+    for pairs, feasible in zip(instances, exhaustive):
+        flips = orient_edges(pairs, 8)
+        assert (flips is not None) == feasible
+        if flips is not None:
+            out_degree, in_degree = _oriented_degrees(pairs, flips)
+            assert max(out_degree) <= 2 and max(in_degree) <= 2

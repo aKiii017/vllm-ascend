@@ -211,7 +211,7 @@ def build_layer_tables(
 
 # 定向可行性的单侧度上限（内核 G=8 实例化 D=2）
 MAX_SIDE_DEG = 2
-# 穷举定向的边数上限（2^E 代价）；超出走贪心
+# 穷举定向的边数上限（2^E 代价）；超出走带记忆的精确搜索
 _EXHAUSTIVE_MAX_EDGES = 12
 
 
@@ -264,15 +264,64 @@ def _deg_cost(out_deg: list[int], in_deg: list[int]) -> tuple[int, int]:
     return mx, viol
 
 
+def _orient_search(pairs: list[tuple[int, int]], ep_size: int) -> tuple[int, ...] | None:
+    """精确定向（带记忆的深度优先）：每条边依次试「不翻」「翻」。
+
+    状态 = (边序号, 各 rank 剩余出度, 各 rank 剩余入度)；同一状态失败一次后不再展开，
+    状态数上限 ∏(已处理边数+1) ≤ 3^ep_size。每步先剪枝：某 rank 剩余关联边数超过它的
+    剩余两侧额度之和即无解。先试「不翻」⇒ 首个解是字典序最小的可行定向（确定性）。
+    """
+    n = len(pairs)
+    # 剩余关联度：第 k 步（处理完前 k 条边后）各 rank 还挂着的边数
+    degree_left = [0] * ep_size
+    for a, b in pairs:
+        degree_left[a] += 1
+        degree_left[b] += 1
+    degree_at = [tuple(degree_left)]
+    for a, b in pairs:
+        degree_left[a] -= 1
+        degree_left[b] -= 1
+        degree_at.append(tuple(degree_left))
+    failed: set[tuple] = set()
+
+    def search(k: int, out_left: tuple[int, ...], in_left: tuple[int, ...]) -> tuple[int, ...] | None:
+        if k == n:
+            return ()
+        state = (k, out_left, in_left)
+        if state in failed:
+            return None
+        a, b = pairs[k]
+        left = degree_at[k + 1]
+        for flip in (0, 1):
+            origin, copy = (b, a) if flip else (a, b)
+            if not (out_left[origin] and in_left[copy]):
+                continue
+            next_out = list(out_left)
+            next_in = list(in_left)
+            next_out[origin] -= 1
+            next_in[copy] -= 1
+            if left[origin] > next_out[origin] + next_in[origin]:
+                continue
+            if left[copy] > next_out[copy] + next_in[copy]:
+                continue
+            rest = search(k + 1, tuple(next_out), tuple(next_in))
+            if rest is not None:
+                return (flip,) + rest
+        failed.add(state)
+        return None
+
+    return search(0, (MAX_SIDE_DEG,) * ep_size, (MAX_SIDE_DEG,) * ep_size)
+
+
 def orient_edges(
     pairs: list[tuple[int, int]], ep_size: int
 ) -> list[int] | None:
-    """求满足单侧度 ≤2 的定向；不可行返回 None。
+    """求满足单侧度 ≤ MAX_SIDE_DEG 的定向；不可行返回 None。
 
     返回 flips：flip[k]=1 表示第 k 条边交换朝向（pairs 中 r_b 作原件方）。
-    E ≤ 12 穷举（2^E，host 侧分钟级事件可忽略）；更大边集贪心（本项目
-    8 冗余部署恒走穷举）。多个可行解取最大单侧度最小者，再取字典序最小者
-    （确定性，AllGather 下各 rank 一致）。
+    E ≤ 12 穷举（2^E）；更大边集走带记忆的精确搜索（冗余 16 的 16 条边）。
+    穷举分支多个可行解取最大单侧度最小者，再取字典序最小者；搜索分支取
+    字典序最小者（都是确定性，AllGather 下各 rank 一致）。
     """
     n = len(pairs)
     if n == 0:
@@ -293,29 +342,8 @@ def orient_edges(
         if _deg_cost(out_deg, in_deg)[0] <= MAX_SIDE_DEG:
             return flips
         return None
-    # 贪心兜底：全正向后迭代翻转以消违例
-    flips = [0] * n
-    for _ in range(4 * n + 8):
-        out_deg, in_deg = _side_degrees(pairs, flips, ep_size)
-        mx, viol = _deg_cost(out_deg, in_deg)
-        if mx <= MAX_SIDE_DEG:
-            return flips
-        # 找违例最重的 rank，翻它关联的、能降违例的一条边
-        worst_rank = max(range(ep_size), key=lambda r: out_deg[r] + in_deg[r])
-        improved = False
-        for k, (a, b) in enumerate(pairs):
-            if worst_rank not in (a, b):
-                continue
-            flips[k] ^= 1
-            o2, i2 = _side_degrees(pairs, flips, ep_size)
-            if _deg_cost(o2, i2)[1] < viol:
-                improved = True
-                break
-            flips[k] ^= 1
-        if not improved:
-            return None
-    out_deg, in_deg = _side_degrees(pairs, flips, ep_size)
-    return flips if _deg_cost(out_deg, in_deg)[0] <= MAX_SIDE_DEG else None
+    flips = _orient_search(pairs, ep_size)
+    return list(flips) if flips is not None else None
 
 
 def layer_mappable(dep_layer: torch.Tensor, n_logical: int, ep_size: int) -> bool:
