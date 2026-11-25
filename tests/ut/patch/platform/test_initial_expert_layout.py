@@ -51,8 +51,10 @@ def test_weight_mapping_ep_size_is_scoped_to_the_call():
 
 
 class _Experts:
-    def __init__(self, num_experts, num_logical_experts, fused_shared=0, mix_placement=False):
-        self.moe_config = SimpleNamespace(num_experts=num_experts, num_logical_experts=num_logical_experts)
+    def __init__(self, num_experts, num_logical_experts, fused_shared=0, mix_placement=False, ep_size=1):
+        self.moe_config = SimpleNamespace(
+            num_experts=num_experts, num_logical_experts=num_logical_experts, ep_size=ep_size
+        )
         self.expert_map_manager = SimpleNamespace(num_fused_shared_experts=fused_shared)
         self.mix_placement = mix_placement
 
@@ -89,11 +91,16 @@ def test_weight_mapping_keeps_the_requested_redundancy(layers):
     assert _requested_redundancy(_Experts)(_model(*layers), 64) == 0
 
 
-def test_model_weight_mapping_covers_ascend_allocated_replicas():
-    """Legacy ``load_weights`` call the class attribute patched at import time."""
+@pytest.mark.parametrize("ep_size", [1, 8])
+def test_model_weight_mapping_covers_ascend_allocated_replicas(ep_size):
+    """Legacy ``load_weights`` call the class attribute patched at import time.
+
+    The layout is the one of the model's EP size, so every replica slot is loaded with the expert that the runtime
+    placement routes to it.
+    """
     routed_experts = patch_eplb._routed_experts.RoutedExperts
     layer = object.__new__(routed_experts)
-    for name, value in vars(_Experts(80, 64)).items():
+    for name, value in vars(_Experts(80, 64, ep_size=ep_size)).items():
         object.__setattr__(layer, name, value)
 
     mapping = routed_experts.make_expert_params_mapping(_model(layer), "gate_proj", "down_proj", "up_proj", 64)
@@ -101,7 +108,7 @@ def test_model_weight_mapping_covers_ascend_allocated_replicas():
     logical_by_physical = {
         expert_id: int(weight_name.split(".")[1]) for _, weight_name, expert_id, shard_id in mapping if shard_id == "w2"
     }
-    assert logical_by_physical == {physical: physical % 64 for physical in range(80)}
+    assert logical_by_physical == dict(enumerate(_build_distributed_initial_expert_map(64, 16, ep_size)))
 
 
 def _kernel_side_degrees(layout: list[list[int]], num_redundant: int) -> tuple[list[int], list[int]]:
