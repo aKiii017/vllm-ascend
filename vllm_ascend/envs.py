@@ -100,6 +100,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Debug only: when 1, the routing probe logs per-slot expert weight statistics once
     # per layer on every rank. Not sensitive.
     "VLLM_ASCEND_ROUTE_PROBE_SLOT_CHECK": lambda: int(os.getenv("VLLM_ASCEND_ROUTE_PROBE_SLOT_CHECK") or 0),
+    # Debug/measurement only: path to a route-override JSON config. When set, every MoE
+    # layer rewrites a configured share of tokens' first top-k slot to a scripted hot
+    # expert (rotating every period_steps forward steps) to build synthetic hotspot
+    # workloads for load-balancer measurements. Hot-reloaded on mtime change (checked
+    # at most once per second). Not sensitive. Default: unset (disabled).
+    "VLLM_ASCEND_ROUTE_OVERRIDE": lambda: os.getenv("VLLM_ASCEND_ROUTE_OVERRIDE", None),
 }
 
 # end-env-vars-definition

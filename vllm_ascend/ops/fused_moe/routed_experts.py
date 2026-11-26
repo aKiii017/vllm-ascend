@@ -34,7 +34,7 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.eplb.adaptor.vllm_adaptor import VllmEplbAdaptor
 from vllm_ascend.eplb.core.eplb_utils import init_eplb_config
-from vllm_ascend.eplb.lplb import lplb_redirect
+from vllm_ascend.eplb.lplb import lplb_redirect, route_override
 from vllm_ascend.lora.fused_moe import sync_lora_context
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -658,6 +658,11 @@ class AscendRoutedExperts(RoutedExperts):  # type: ignore[no-redef]
             router_logits=router_logits,
             input_ids=input_ids,
         )
+        if route_override.active():
+            # Measurement hook (VLLM_ASCEND_ROUTE_OVERRIDE): scripted hotspot
+            # workloads. Applied on logical ids so both LPLB arms see the same
+            # forced load.
+            topk_ids = route_override.apply(topk_ids, getattr(self, "layer_name", ""))
         if not _EXTRA_CTX.in_profile_run:
             route_probe_record(
                 self.layer_name,
