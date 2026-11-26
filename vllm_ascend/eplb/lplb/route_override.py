@@ -46,6 +46,7 @@ import re
 import time
 
 import torch
+from vllm.logger import logger
 
 from vllm_ascend import envs
 
@@ -63,12 +64,13 @@ _state: dict = {
     "checked_at": 0.0,
     "cfg": None,
     "phase": {},
+    "applied": set(),
 }
 
 
 def reset_state() -> None:
     """Forget cached config and per-layer phase counters (unit tests only)."""
-    _state.update(path=None, mtime=-1.0, checked_at=0.0, cfg=None, phase={})
+    _state.update(path=None, mtime=-1.0, checked_at=0.0, cfg=None, phase={}, applied=set())
 
 
 def _load() -> dict | None:
@@ -78,7 +80,7 @@ def _load() -> dict | None:
     stat can block for seconds, and the planner gate hit the same problem in
     the MoE hot path before (2026-11-10 trace attribution).
     """
-    path = envs.VLLM_ASCEND_ROUTE_OVERRIDE
+    path = envs.VLLM_ASCEND_ROUTE_OVERRIDE or os.getenv("VLLM_ASCEND_ROUTE_OVERRIDE", "")
     if not path:
         return None
     now = time.monotonic()
@@ -96,6 +98,8 @@ def _load() -> dict | None:
             cfg["hot_experts"] = [[int(e) for e in row] for row in cfg.get("hot_experts", [])]
             cfg["_active"] = bool(cfg["hot_experts"]) and cfg["share"] > 0.0
             _state["cfg"], _state["mtime"] = cfg, mtime
+            logger.info("route-override: config loaded share=%s period_steps=%s rows=%d active=%s (%s)",
+                        cfg["share"], cfg["period_steps"], len(cfg["hot_experts"]), cfg["_active"], path)
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         _state["cfg"], _state["mtime"] = None, -1.0
     return _state["cfg"]
@@ -153,6 +157,10 @@ def apply(topk_ids: torch.Tensor, layer_name: str) -> torch.Tensor:
     gen.manual_seed((cfg["seed"] * SEED_MIX + layer_idx * 97 + phase) & 0x7FFF_FFFF_FFFF)
     u = torch.rand(ids.shape[0], generator=gen).to(device=ids.device, non_blocking=True)
     hot_t = torch.tensor(hot, dtype=ids.dtype, device=ids.device)
+    if layer_idx not in _state["applied"]:       # 首次生效即报——仪器静默失效无法排查
+        _state["applied"].add(layer_idx)
+        logger.info("route-override: first apply layer=%d hot=%d share=%.2f tokens=%d",
+                    layer_idx, hot, float(cfg["share"]), int(ids.shape[0]))
     sel = ~(ids == hot_t).any(dim=1) & (u < cfg["share"])
     out = ids.clone()                  # 输入不动（route probe 还要看原 id）
     out[sel, 0] = hot_t                # 只改 slot-0；整行替换会产生重复 id
