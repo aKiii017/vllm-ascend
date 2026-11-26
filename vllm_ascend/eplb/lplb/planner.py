@@ -128,6 +128,12 @@ class LplbPlanner:
         # 仅当加载的 lplb_npu 扩展 schema 支持该参数时透传（旧 .so 四参兼容）
         self._refine_from: int = min(5, max(1, int(getattr(eplb_config, "lplb_refine_from", 1))))
         self._solve_extra: tuple = ()
+        # solve 融合档（lplb_use_fused_solve）：单算子替代「wk 构建 + solve +
+        # o_weight 填充/散射」共 7 个小算子，内核算术位级等价（tests/
+        # test_solve_fused.py 上卡对拍把关）。仅非 debug 的内核 solve+map
+        # 视图路径生效；扩展缺该算子自动关闭
+        self.use_fused_solve: bool = bool(getattr(eplb_config, "lplb_use_fused_solve", False))
+        self._fused_tabs: dict[int, tuple] = {}  # layer_id -> (view, wk_src32, wk_idx32, ow_slot32)
         self.npu_views: dict[int, "NpuSolveView"] = {}
         self._wk_buffer: torch.Tensor | None = None  # [max N_LOGICAL] int32，solve 输入复用缓冲（按内核几何取前缀）
         self._ar_buffer: torch.Tensor | None = None  # [n_logical] int32，all_reduce 复用缓冲（省每层 clone 分配；hist 本地值 map/log 仍要用）
@@ -149,6 +155,17 @@ class LplbPlanner:
                     "[lplb] lplb_refine_from=%d 需要新版 lplb_npu 扩展（五参 schema），"
                     "当前扩展不支持，按 1（每步精化）运行", self._refine_from,
                 )
+            if self.use_fused_solve:
+                try:
+                    has_fused = hasattr(torch.ops.lplb_npu, "solve_fused")
+                except Exception:  # noqa: BLE001 —— 扩展未加载
+                    has_fused = False
+                if not has_fused:
+                    logger.warning(
+                        "[lplb] lplb_use_fused_solve=true 但加载的 lplb_npu 扩展无 "
+                        "solve_fused 算子，按 False 运行"
+                    )
+                    self.use_fused_solve = False
         # count/map 内核档（§P4）：虚拟部署视图（NpuMapView），依赖 solve 视图的
         # 定向+染色簿记；solve 视图不存在时自动整层回退 torch count/map
         self.use_npu_count_map: bool = bool(
@@ -586,9 +603,26 @@ class LplbPlanner:
 
         # ② solve（§4.2）：LP 输出每条边流向原件的比例
         # 静态表模式直接取预解比例；逐步模式走 NPU 内核（视图可映射时），
-        # 契约拒绝等异常落 torch 兜底
+        # 契约拒绝等异常落 torch 兜底；融合档一次调用直接产出 o_weight
+        # （视图空间比例），不再落 ratio/ratio_edges 中间张量
+        fused = (
+            self.use_fused_solve
+            and not self.debug
+            and not use_static
+            and view is not None
+            and map_view is not None
+        )
+        ratio_edges: torch.Tensor | None = None
         if use_static:
             ratio_edges = tables.ratio_static
+        elif fused:
+            try:
+                bufs = self._ensure_map_bufs(layer_id, tables, flat.device)
+                self._solve_npu_fused(layer_id, view, map_view, w_hist, bufs["ow"])
+            except Exception:
+                self.gate_reject["npu_fused_error"] = self.gate_reject.get("npu_fused_error", 0) + 1
+                fused = False
+                ratio_edges = self._solve(tables, w_hist.float())
         elif view is not None:
             try:
                 ratio_edges = self._solve_npu(view, w_hist)
@@ -597,13 +631,16 @@ class LplbPlanner:
                 ratio_edges = self._solve(tables, w_hist.float())
         else:
             ratio_edges = self._solve(tables, w_hist.float())
-        ratio = torch.zeros(tables.n_logical, dtype=torch.float32, device=flat.device)
-        ratio[tables.edge_expert] = ratio_edges
+        ratio: torch.Tensor | None = None
+        if not fused:
+            ratio = torch.zeros(tables.n_logical, dtype=torch.float32, device=flat.device)
+            ratio[tables.edge_expert] = ratio_edges
         t2 = self._tick()
 
         # ③ map（§4.3）：精确整数分流，确定性打散（提取为 _map_stage 新老路径共用）
         out = self._map_stage(
-            layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix)
+            layer_id, tables, flat, hist, ratio_edges, view, map_view, fake_flat, matrix,
+            fused=fused)
         t3 = self._tick()
 
         if self.debug:
@@ -632,18 +669,42 @@ class LplbPlanner:
         tables: LayerTables,
         flat: torch.Tensor,
         hist: torch.Tensor,
-        ratio_edges: torch.Tensor,
+        ratio_edges: torch.Tensor | None,
         view,
         map_view,
         fake_flat: torch.Tensor | None,
         matrix: torch.Tensor | None,
+        fused: bool = False,
     ) -> torch.Tensor:
         """③ map（§4.3）：精确整数分流，确定性打散（新老路径共用）。
 
         内核档：o_weight 用视图空间比例（flip 前的内核直出语义）；
         内核打散 (cnt*499+41)%total 在 499|n_e 时退化为 499 量子化（§2.5
         原实现缺陷，内核忠实继承），debug 自检容差随之放宽。
+        融合档（fused=True）：o_weight 已由 solve_fused 在内核里填好
+        （0.5 兜底 + 视图空间比例），这里直接送 map_idx；异常时从 o_weight
+        反推 ratio_edges 落回 torch 兜底。
         """
+        if fused and map_view is not None:
+            try:
+                o_weight = self._map_bufs[layer_id]["ow"]
+                mapped_fake = torch.ops.lplb_npu.map_idx(
+                    fake_flat,
+                    o_weight.view(1, tables.ep_size, 2),
+                    matrix,
+                    map_view.o2r,
+                    map_view.phy2log,
+                    self._n_sms,
+                    256,  # block_dim，同 count
+                )
+                return map_view.out_translate[mapped_fake]
+            except Exception:
+                self.gate_reject["npu_map_error"] = self.gate_reject.get("npu_map_error", 0) + 1
+                fused = False
+                bufs = self._ensure_map_bufs(layer_id, tables, flat.device)
+                ow = bufs["ow"]
+                # o_weight 是视图空间（含 0.5 兜底）；翻回 tables 原件方向重建 ratio
+                ratio_edges = torch.where(view.flip, 1.0 - ow[map_view.ow_idx], ow[map_view.ow_idx])
         # v4：持久缓冲复用（zero_/fill_ 有清零内核但无分配——分配才是停等源）
         bufs = self._ensure_map_bufs(layer_id, tables, flat.device)
         ratio = bufs["ratio"]
@@ -817,6 +878,36 @@ class LplbPlanner:
         # 内核比例是视图空间（视图原件方向）语义；flip 边翻回 tables 原件方向
         p = probs.view(-1)[view.ratio_idx]
         return torch.where(view.flip, 1.0 - p, p)
+
+    def _solve_npu_fused(self, layer_id: int, view: NpuSolveView, map_view, w_hist: torch.Tensor,
+                         o_weight: torch.Tensor) -> None:
+        """solve 融合档：一次内核调用替代「wk 构建 + solve + o_weight 填充/散射」。
+
+        内核算术与 Python 链路位级等价（int32 截断、IPM 步数、refine_from 均同
+        _solve_npu）；o_weight 直接落视图空间比例（map_idx 的输入语义），
+        ratio/ratio_edges 中间张量不再构建。表换算（int64→int32、ow_slot 按
+        probs 槽位重排）只在视图重建后做一次，缓存在 self._fused_tabs。
+        异常由调用方落回逐算子 NPU 路径/torch 路径。
+        """
+        self._npu_solve_calls += 1
+        tabs = self._fused_tabs.get(layer_id)
+        if tabs is None or tabs[0] is not view:
+            e = view.r2o.shape[0] * view.dup
+            slots = view.ratio_idx.tolist()
+            if sorted(slots) != list(range(e)):
+                # 概率槽与边不满一一对应时融合散射无定义，退逐算子路径
+                raise ValueError(f"ratio_idx 不是 [0, {e}) 置换，融合档不可用")
+            inv = torch.argsort(view.ratio_idx)
+            tabs = (view,
+                    view.wk_src.to(torch.int32),
+                    view.wk_idx.to(torch.int32),
+                    map_view.ow_idx[inv].to(torch.int32))
+            self._fused_tabs[layer_id] = tabs
+        _, wk_src, wk_idx, ow_slot = tabs
+        n_log = _KERNEL_GEOMETRY[view.r2o.shape[0]]["n_logical"]
+        torch.ops.lplb_npu.solve_fused(
+            w_hist, wk_src, wk_idx, view.wk_scale, view.r2o, view.phy2log,
+            self._npu_avail, ow_slot, o_weight, n_log, *self._solve_extra)
 
     @staticmethod
     def _solve_lp(t: LayerTables, w: torch.Tensor, dikin_iters: int) -> tuple[torch.Tensor, torch.Tensor, dict]:

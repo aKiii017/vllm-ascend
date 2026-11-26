@@ -290,6 +290,7 @@ class EplbConfig:
     lplb_use_npu_solve: bool = False  # LP 求解走 lplb_npu 内核（逻辑置换适配器）；扩展缺失/层不可映射自动回退 torch
     lplb_use_npu_count_map: bool = False  # count/map 也走内核（虚拟部署视图）；依赖 lplb_use_npu_solve，视图缺失自动回退 torch
     lplb_refine_from: int = 1  # NPU solve 内核精化起点（1=每步精化；5=仅末步，省 ~40% solve；旧扩展无此参数自动按 1）
+    lplb_use_fused_solve: bool = False  # solve 融合档：单算子替代「wk 构建 + solve + o_weight 填充/散射」7 个小算子；仅非 debug 内核路径生效，扩展缺算子自动按 False
     # Model Runner V2 only. Restricts which batch phase contributes to the
     # upstream EPLB expert-load window; any prefill request marks the batch
     # as prefill.
