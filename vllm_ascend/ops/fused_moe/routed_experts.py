@@ -329,6 +329,7 @@ def make_eplb_placement_config(eplb_config, num_redundant_experts: int) -> Simpl
         expert_map_path=eplb_config.expert_map_path,
         dynamic_eplb=eplb_config.dynamic_eplb,
         num_redundant_experts=num_redundant_experts,
+        enable_lplb=bool(getattr(eplb_config, "enable_lplb", False)),
     )
 
 

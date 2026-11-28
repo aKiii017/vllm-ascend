@@ -328,6 +328,8 @@ class EplbConfig:
                 raise ValueError(f"lplb_dikin_iters must be a positive integer; got {self.lplb_dikin_iters}")
             if self.lplb_refine_from < 1 or self.lplb_refine_from > 5:
                 raise ValueError(f"lplb_refine_from must be in [1, 5]; got {self.lplb_refine_from}")
+        if self.eplb_policy_type == 4 and not self.enable_lplb:
+            raise ValueError("eplb_policy_type=4 (FlowAware) is the LPLB placement policy; it requires enable_lplb")
         if self.dynamic_eplb:
             assert (
                 os.getenv("DYNAMIC_EPLB", "false").lower() in ("true", "1")

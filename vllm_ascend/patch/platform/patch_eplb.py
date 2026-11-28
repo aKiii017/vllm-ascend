@@ -368,12 +368,28 @@ def _patch_communicator_factory() -> None:
     _eplb_state.create_eplb_communicator = wrapped_factory
 
 
+_original_initial_expert_map = None  # 被替换前的上游布局（LPLB 关闭时回退用）
+
+
+def _lplb_placement_enabled() -> bool:
+    """分散初始放置与 LPLB 绑定：enable_lplb 关闭时保持上游 EPLB 的原始布局。"""
+    try:
+        from vllm_ascend.ascend_config import get_ascend_config
+
+        return bool(get_ascend_config().eplb_config.enable_lplb)
+    except Exception:
+        return False
+
+
 def _build_distributed_initial_expert_map(
     num_routed_experts: int,
     num_redundant_experts: int,
     ep_size: int | None = None,
 ) -> Sequence[int]:
     """Initial physical layout; the EP size comes from the loading call when omitted."""
+    if not _lplb_placement_enabled() and _original_initial_expert_map is not None:
+        # LPLB 关闭：上游布局（[原件, 冗余 i%n] 平铺，rank 主序，冗余堆在末尾 rank）
+        return _original_initial_expert_map(num_routed_experts, num_redundant_experts)
     if ep_size is None:
         ep_size = EXPERT_MAPPING_EP_SIZE.get()
     return build_distributed_initial_expert_map(num_routed_experts, num_redundant_experts, ep_size)
@@ -442,6 +458,8 @@ def _patch_initial_expert_layout() -> None:
     build_map = _eplb_state.EplbState.build_initial_global_physical_to_logical_map
     if "ep_size" in signature(build_map).parameters:
         return
+    global _original_initial_expert_map
+    _original_initial_expert_map = build_map
     _eplb_state.EplbState.build_initial_global_physical_to_logical_map = staticmethod(
         _build_distributed_initial_expert_map
     )

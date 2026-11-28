@@ -50,11 +50,16 @@ def expert_file_to_tensor(expert_map_path, layer_id):
     return global_placement, physical_count
 
 
-def generate_global_placement(n_expert, ep_size, n_redundant, num_shared_experts):
+def generate_global_placement(n_expert, ep_size, n_redundant, num_shared_experts, lplb_enabled=False):
     n_expert -= num_shared_experts
     if (n_expert + n_redundant) % ep_size != 0:
         raise ValueError("(n_expert + n_redundant) % ep_size must be 0")
     if num_shared_experts == 0:
+        if not lplb_enabled:
+            # 上游布局（与 EplbState.build_initial_global_physical_to_logical_map 一致）：
+            # [原件, 冗余 i%n] 平铺后按 rank 切片——冗余堆在末尾 rank。放置修复与 LPLB 绑定。
+            flat = list(range(n_expert)) + [i % n_expert for i in range(n_redundant)]
+            return torch.tensor(flat, dtype=torch.int32).view(ep_size, -1)
         # Same layout the checkpoint loader uses (RoutedExperts.make_expert_params_mapping
         # reads it through EplbState.build_initial_global_physical_to_logical_map):
         # originals contiguous per rank, redundant experts spread so that the LPLB
@@ -111,7 +116,10 @@ def init_eplb_config(eplb_config, layer_id, moe_config, mix_placement=False, num
         return None, expert_map, None, 0
 
     if global_placement is None:
-        global_placement = generate_global_placement(n_experts, ep_size, n_redundant, num_shared_experts)
+        lplb_enabled = bool(getattr(eplb_config, "enable_lplb", False))
+        global_placement = generate_global_placement(
+            n_experts, ep_size, n_redundant, num_shared_experts, lplb_enabled
+        )
         if mix_placement:
             n_redundant += ep_size - 1
     global_expert_map = []
