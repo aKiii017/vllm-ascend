@@ -1920,6 +1920,28 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_enable_lplb_rejects_dp_attention(self, mock_fix):
+        # LPLB count AR 是组级集合：DP attention 下各 rank token 数不同，
+        # min_tokens 门控/模型空批早退都会集合不齐 → 全组挂死（启动期拒绝）
+        vc = VllmConfig()
+        vc.parallel_config.data_parallel_size = 4
+        vc.additional_config = {"eplb_config": {"enable_lplb": True, "dynamic_eplb": True}}
+        with patch.dict(os.environ, {"DYNAMIC_EPLB": "true"}):
+            with self.assertRaisesRegex(ValueError, "data_parallel_size > 1"):
+                init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_enable_lplb_allows_pure_tp_ep(self, mock_fix):
+        vc = VllmConfig()
+        vc.parallel_config.data_parallel_size = 1
+        vc.additional_config = {"eplb_config": {"enable_lplb": True, "dynamic_eplb": True}}
+        with patch.dict(os.environ, {"DYNAMIC_EPLB": "true"}):
+            config = init_ascend_config(vc)
+        self.assertTrue(config.eplb_config.enable_lplb)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_refresh_string_false_reuses_cached_config(self, mock_fix):
         vc = VllmConfig()
         vc.additional_config = {"refresh": "false"}

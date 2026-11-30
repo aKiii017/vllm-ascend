@@ -652,6 +652,9 @@ class LplbPlanner:
             # ep_group 是 vllm GroupCoordinator(Patch)，torch.distributed 只接受
             # 底层已注册的 ProcessGroup（device_group，HCCL）
             pg = getattr(ep_group, "device_group", ep_group)
+            # 组级集合：所有 EP rank 必须同层同步进入。DP-attention 下各 rank
+            # token 数不同，min_tokens 门控（本地 batch）与模型空批早退都会
+            # 造成集合不齐 → 全组挂死；该组合已在 ascend_config 启动期拒绝。
             dist.all_reduce(w_hist, group=pg)
         t1 = self._tick()
 

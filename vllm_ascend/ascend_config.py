@@ -710,6 +710,16 @@ class AscendConfig:
             and vc.model_config.is_moe
         ):
             raise ValueError("enable_force_eplb cannot be mixed with dynamic_eplb.")
+        if self.eplb_config.enable_lplb and vc.parallel_config.data_parallel_size > 1:
+            raise ValueError(
+                "enable_lplb cannot be combined with data_parallel_size > 1 (DP attention). "
+                "The LPLB count all-reduce is a per-MoE-layer collective every rank must enter "
+                "in the same step, but under DP attention per-rank gate decisions (min_tokens "
+                "on the local batch) and empty-batch early-exits in model forwards (no "
+                "vllm-ascend model family has been audited for the empty-token path yet) "
+                "diverge across ranks, hanging the whole group inside the collective with no "
+                "traceback. Run LPLB with pure TP/EP (data_parallel_size=1)."
+            )
         if self.enable_dsa_cp and vc.parallel_config.prefill_context_parallel_size > 1:
             raise ValueError(
                 "DSA-CP and PCP cannot be enabled at the same time. "
