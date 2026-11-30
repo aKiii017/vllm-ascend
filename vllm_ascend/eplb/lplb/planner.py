@@ -47,6 +47,7 @@ from vllm_ascend.eplb.lplb.npu_solve import (
     build_npu_view,
     kernel_available,
 )
+from vllm_ascend.eplb.lplb.relief import build_relief_rounds, relief_solve
 from vllm_ascend.eplb.lplb.tables import (
     FALLBACK_RATIO,
     LayerTables,
@@ -133,6 +134,12 @@ class LplbPlanner:
         # test_solve_fused.py 上卡对拍把关）。仅非 debug 的内核 solve+map
         # 视图路径生效；扩展缺该算子自动关闭
         self.use_fused_solve: bool = bool(getattr(eplb_config, "lplb_use_fused_solve", False))
+        # Relief 整数移半求解（relief.py，arXiv 2611.11402）：替代 LP 本体的
+        # 逐边移半 Gauss–Seidel。直接作用于边缘表原语，无需内核拓扑视图
+        # （任意二分度数可用）；开启时 solve 分发优先于 NPU LP 内核。
+        self.use_relief_solve: bool = bool(getattr(eplb_config, "lplb_use_relief_solve", False))
+        self.relief_passes: int = int(getattr(eplb_config, "lplb_relief_passes", 3))
+        self.relief_rounds: dict[int, list[torch.Tensor]] = {}  # 层 → 着色轮次（放置刷新时重建）
         self._fused_tabs: dict[int, tuple] = {}  # layer_id -> (view, wk_src32, wk_idx32, ow_slot32)
         self.npu_views: dict[int, "NpuSolveView"] = {}
         self._wk_buffer: torch.Tensor | None = None  # [max N_LOGICAL] int32，solve 输入复用缓冲（按内核几何取前缀）
@@ -460,6 +467,7 @@ class LplbPlanner:
             self.tables.pop(layer_id, None)
             self.npu_views.pop(layer_id, None)
             self.npu_map_views.pop(layer_id, None)
+            self.relief_rounds.pop(layer_id, None)
             logger.info(
                 "[lplb] layer=%s tables rebuilt: edges=0 out_of_scope=%d → 退化为静态绑定",
                 layer_id, tables.n_out_of_scope,
@@ -491,12 +499,25 @@ class LplbPlanner:
             if (self.use_npu_count_map and view is not None)
             else None
         )
+        # Relief 轮次表：贪心边着色（host 一次，随放置刷新重建）；relief 未
+        # 开启时清缓存。空轮次表（无边）在上面的 n_edges==0 分支已清。
+        if self.use_relief_solve:
+            rounds = build_relief_rounds(
+                tables.w_rows[: tables.n_edges], tables.w_rows[tables.n_edges :]
+            )
+        else:
+            rounds = None
+            self.relief_rounds.pop(layer_id, None)
         if self.device is not None:
             tables = tables.to_device(self.device)
             if view is not None:
                 view = view.to_device(self.device)
             if map_view is not None:
                 map_view = map_view.to_device(self.device)
+            if rounds is not None:
+                rounds = [r.to(self.device) for r in rounds]
+        if rounds is not None:
+            self.relief_rounds[layer_id] = rounds
         self.tables[layer_id] = tables
         self._map_bufs.pop(layer_id, None)  # v4：边数/形状随新表变，持久缓冲重建
         if view is not None:
@@ -607,6 +628,7 @@ class LplbPlanner:
         # （视图空间比例），不再落 ratio/ratio_edges 中间张量
         fused = (
             self.use_fused_solve
+            and not self.use_relief_solve  # relief 臂不产 o_weight 缓冲，互斥
             and not self.debug
             and not use_static
             and view is not None
@@ -615,6 +637,10 @@ class LplbPlanner:
         ratio_edges: torch.Tensor | None = None
         if use_static:
             ratio_edges = tables.ratio_static
+        elif self.use_relief_solve:
+            # Relief：整数逐边移半，直接吃 w_hist 整数计数（不归一化，与
+            # LP 臂的 w/w.max() 不同——整数算法无尺度不变需求）
+            ratio_edges = self._solve_relief(layer_id, tables, w_hist)
         elif fused:
             try:
                 bufs = self._ensure_map_bufs(layer_id, tables, flat.device)
@@ -977,6 +1003,28 @@ class LplbPlanner:
                     self._last_debug["residual"],
                     self._last_debug["x_M"],
                 )
+        return ratio
+
+    def _solve_relief(self, layer_id: int, t: LayerTables, w: torch.Tensor) -> torch.Tensor:
+        """Relief 整数逐边移半求解（relief.py）。返回 [E] 原件比例（float32）。
+
+        整数算术无收敛失败：不进 avail_fail_count。固定负载 round(f_mat @ w)
+        含出域专家 1/ndup 份额，误差 ≤ 出域专家数/2 token（R16 放置为 0）。
+        轮次表缓存缺失时（理论不可达：update_layer_tables 统一重建）就地补建。
+        """
+        self.solve_count += 1
+        rounds = self.relief_rounds.get(layer_id)
+        if rounds is None:
+            rounds = build_relief_rounds(t.w_rows[: t.n_edges], t.w_rows[t.n_edges :])
+            if self.device is not None:
+                rounds = [r.to(self.device) for r in rounds]
+            self.relief_rounds[layer_id] = rounds
+        tok = w[t.edge_expert].to(torch.int64)
+        fixed = torch.round(t.f_mat.to(torch.float64) @ w.to(torch.float64)).to(torch.int64)
+        ratio, _avail = relief_solve(
+            tok, fixed, t.w_rows[: t.n_edges], t.w_rows[t.n_edges :],
+            rounds, self.relief_passes,
+        )
         return ratio
 
     def _map(

@@ -291,6 +291,8 @@ class EplbConfig:
     lplb_use_npu_count_map: bool = False  # count/map 也走内核（虚拟部署视图）；依赖 lplb_use_npu_solve，视图缺失自动回退 torch
     lplb_refine_from: int = 1  # NPU solve 内核精化起点（1=每步精化；5=仅末步，省 ~40% solve；旧扩展无此参数自动按 1）
     lplb_use_fused_solve: bool = False  # solve 融合档：单算子替代「wk 构建 + solve + o_weight 填充/散射」7 个小算子；仅非 debug 内核路径生效，扩展缺算子自动按 False
+    lplb_use_relief_solve: bool = False  # Relief 整数移半求解（arXiv 2611.11402）替代 LP 本体；直接作用于边缘表，无需内核拓扑视图，开启时优先于 lplb_use_npu_solve
+    lplb_relief_passes: int = 3  # Relief 全边游走遍数（11-30 离线回放：真实环放置 I=3 起 attainment≥99.7% 饱和）
     # Model Runner V2 only. Restricts which batch phase contributes to the
     # upstream EPLB expert-load window; any prefill request marks the batch
     # as prefill.
@@ -328,6 +330,8 @@ class EplbConfig:
                 raise ValueError(f"lplb_dikin_iters must be a positive integer; got {self.lplb_dikin_iters}")
             if self.lplb_refine_from < 1 or self.lplb_refine_from > 5:
                 raise ValueError(f"lplb_refine_from must be in [1, 5]; got {self.lplb_refine_from}")
+            if self.lplb_relief_passes < 1 or not isinstance(self.lplb_relief_passes, int):
+                raise ValueError(f"lplb_relief_passes must be a positive integer; got {self.lplb_relief_passes}")
         if self.eplb_policy_type == 4 and not self.enable_lplb:
             raise ValueError("eplb_policy_type=4 (FlowAware) is the LPLB placement policy; it requires enable_lplb")
         if self.dynamic_eplb:
