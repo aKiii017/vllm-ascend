@@ -140,6 +140,11 @@ class LplbPlanner:
         self.use_relief_solve: bool = bool(getattr(eplb_config, "lplb_use_relief_solve", False))
         self.relief_passes: int = int(getattr(eplb_config, "lplb_relief_passes", 3))
         self.relief_rounds: dict[int, list[torch.Tensor]] = {}  # 层 → 着色轮次（放置刷新时重建）
+        # fail-fast（sglang 借鉴，show1126f 教训：融合档 100% 运行期回退而门禁
+        # 全绿）：true 时内核路径运行期异常直接抛出、不静默回退——验证窗专用；
+        # 生产保持回退韧性（默认 False）
+        self.fail_fast: bool = bool(getattr(eplb_config, "lplb_fail_fast", False))
+        self._fallback_warned: set[str] = set()  # 已打首次告警的回退原因
         self._fused_tabs: dict[int, tuple] = {}  # layer_id -> (view, wk_src32, wk_idx32, ow_slot32)
         self.npu_views: dict[int, "NpuSolveView"] = {}
         self._wk_buffer: torch.Tensor | None = None  # [max N_LOGICAL] int32，solve 输入复用缓冲（按内核几何取前缀）
@@ -148,6 +153,10 @@ class LplbPlanner:
         self._npu_solve_calls = 0  # host 侧调用计数（配合 _npu_avail 求失败率）
         self._last_debug: dict = {}  # 逐次调试信息（torch 路径在 _solve 写，内核路径在 _solve_npu 写）
         if self.use_npu_solve and not kernel_available():
+            if self.fail_fast:
+                raise RuntimeError(
+                    "[lplb] fail_fast=true 而 lplb_npu 扩展不可用：拒绝静默回退 torch solve"
+                )
             logger.warning("[lplb] lplb_use_npu_solve=true 但 lplb_npu 扩展不可用，回退 torch solve")
             self.use_npu_solve = False
         if self.use_npu_solve:
@@ -168,6 +177,11 @@ class LplbPlanner:
                 except Exception:  # noqa: BLE001 —— 扩展未加载
                     has_fused = False
                 if not has_fused:
+                    if self.fail_fast:
+                        raise RuntimeError(
+                            "[lplb] fail_fast=true 而加载的 lplb_npu 扩展无 solve_fused 算子："
+                            "拒绝静默按 False 运行"
+                        )
                     logger.warning(
                         "[lplb] lplb_use_fused_solve=true 但加载的 lplb_npu 扩展无 "
                         "solve_fused 算子，按 False 运行"
@@ -571,6 +585,25 @@ class LplbPlanner:
             if d > self._host_max_ms:
                 self._host_max_ms = d
 
+    def _on_kernel_fallback(self, reason: str) -> None:
+        """内核路径运行期回退的统一出口：计数 + 首次 WARNING 带栈 + fail-fast。
+
+        show1126f 教训：融合档 100% 运行期回退只有计数器、无日志，窗口自检
+        没看计数器 → 门禁全绿。现在首次回退打 WARNING（带栈，此后仅计数），
+        门禁/窗口脚本按 gate_reject 非零或该日志行判红；lplb_fail_fast=true
+        （验证窗专用）时直接重抛当前异常，禁静默降级。只能在 except 块内调用。
+        """
+        self.gate_reject[reason] = self.gate_reject.get(reason, 0) + 1
+        if reason not in self._fallback_warned:
+            self._fallback_warned.add(reason)
+            logger.warning(
+                "[lplb] 内核路径回退 %s（首次，此后仅计数；fail_fast=true 会直接抛出）",
+                reason,
+                exc_info=True,
+            )
+        if self.fail_fast:
+            raise  # 重抛当前异常：fail_fast 下不回退
+
     def _redirect_impl(
         self,
         layer_id: int,
@@ -607,7 +640,7 @@ class LplbPlanner:
                 # 内核计数在假逻辑空间；翻译回真实逻辑空间（gather 即反置换）
                 hist = total_256[map_view.log2fake].to(torch.int32)
             except Exception:
-                self.gate_reject["npu_count_error"] = self.gate_reject.get("npu_count_error", 0) + 1
+                self._on_kernel_fallback("npu_count_error")
                 map_view, fake_flat, matrix = None, None, None
         if map_view is None:
             hist = torch.bincount(flat, minlength=tables.n_logical).to(torch.int32)
@@ -646,14 +679,14 @@ class LplbPlanner:
                 bufs = self._ensure_map_bufs(layer_id, tables, flat.device)
                 self._solve_npu_fused(layer_id, view, map_view, w_hist, bufs["ow"])
             except Exception:
-                self.gate_reject["npu_fused_error"] = self.gate_reject.get("npu_fused_error", 0) + 1
+                self._on_kernel_fallback("npu_fused_error")
                 fused = False
                 ratio_edges = self._solve(tables, w_hist.float())
         elif view is not None:
             try:
                 ratio_edges = self._solve_npu(view, w_hist)
             except Exception:
-                self.gate_reject["npu_solve_error"] = self.gate_reject.get("npu_solve_error", 0) + 1
+                self._on_kernel_fallback("npu_solve_error")
                 ratio_edges = self._solve(tables, w_hist.float())
         else:
             ratio_edges = self._solve(tables, w_hist.float())
@@ -725,7 +758,7 @@ class LplbPlanner:
                 )
                 return map_view.out_translate[mapped_fake]
             except Exception:
-                self.gate_reject["npu_map_error"] = self.gate_reject.get("npu_map_error", 0) + 1
+                self._on_kernel_fallback("npu_map_error")
                 fused = False
                 bufs = self._ensure_map_bufs(layer_id, tables, flat.device)
                 ow = bufs["ow"]
@@ -753,7 +786,7 @@ class LplbPlanner:
                 )
                 out = map_view.out_translate[mapped_fake]
             except Exception:
-                self.gate_reject["npu_map_error"] = self.gate_reject.get("npu_map_error", 0) + 1
+                self._on_kernel_fallback("npu_map_error")
                 out = self._map(tables, ratio, hist, flat)
         else:
             out = self._map(tables, ratio, hist, flat)

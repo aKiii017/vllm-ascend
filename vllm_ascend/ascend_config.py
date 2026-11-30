@@ -293,6 +293,7 @@ class EplbConfig:
     lplb_use_fused_solve: bool = False  # solve 融合档：单算子替代「wk 构建 + solve + o_weight 填充/散射」7 个小算子；仅非 debug 内核路径生效，扩展缺算子自动按 False
     lplb_use_relief_solve: bool = False  # Relief 整数移半求解（arXiv 2611.11402）替代 LP 本体；直接作用于边缘表，无需内核拓扑视图，开启时优先于 lplb_use_npu_solve
     lplb_relief_passes: int = 3  # Relief 全边游走遍数（11-30 离线回放：真实环放置 I=3 起 attainment≥99.7% 饱和）
+    lplb_fail_fast: bool = False  # 验证窗专用：内核路径运行期异常直接抛出、启动期内核/算子缺失直接拒绝，禁静默回退（show1126f 教训）；生产默认 False 保持回退韧性
     # Model Runner V2 only. Restricts which batch phase contributes to the
     # upstream EPLB expert-load window; any prefill request marks the batch
     # as prefill.
