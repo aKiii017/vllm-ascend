@@ -371,7 +371,7 @@ class EplbWorker:
                 try:
                     from vllm_ascend.eplb.lplb.presolve import presolve_layer
 
-                    presolved_layer = presolve_layer(
+                    presolved_layer = _compact.solve_layer(layer_id, presolve_layer,
                         new_expert_map,
                         log2phy_map,
                         torch.tensor(heat_layer, dtype=torch.float32),
@@ -473,12 +473,14 @@ class EplbProcess:
             try:
                 request = planner_q.get()
 
+                _compact.begin_cycle(self.worker.rank_id)
                 packed_update_info = self.worker.do_update()
 
                 while True:
                     if not block_update_q.empty():
                         continue
-                    block_update_q.put(packed_update_info)
+                    block_update_q.put(_compact.encode_result(packed_update_info))
+                    _compact.finish_cycle()
                     break
 
             except Exception as e:
@@ -497,3 +499,6 @@ class EplbProcess:
 
         proc.start()
         return proc
+
+# Isolated compact plan transport.
+import compact_plan_ipc as _compact

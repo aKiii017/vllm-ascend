@@ -201,7 +201,8 @@ class EplbUpdator:
         """
         while True:
             try:
-                return self.eplb_process.block_update_q.get(timeout=timeout_s)
+                payload = self.eplb_process.block_update_q.get(timeout=timeout_s)
+                return _compact.decode_packet(payload, _CompactLayerTables)
             except queue.Empty:
                 if self.process is not None and not self.process.is_alive():
                     logger.error(
@@ -299,3 +300,7 @@ class EplbUpdator:
             self.process.terminate()
             self.process.join()
             logger.info("[eplb/updator] EPLB subprocess terminated")
+
+# Isolated compact plan transport.
+import compact_plan_ipc as _compact
+from vllm_ascend.eplb.lplb.tables import LayerTables as _CompactLayerTables

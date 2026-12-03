@@ -106,6 +106,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # workloads for load-balancer measurements. Hot-reloaded on mtime change (checked
     # at most once per second). Not sensitive. Default: unset (disabled).
     "VLLM_ASCEND_ROUTE_OVERRIDE": lambda: os.getenv("VLLM_ASCEND_ROUTE_OVERRIDE", None),
+    # LPLB relief solver: maximum replicas per expert group the relief split will
+    # cover (the NPU kernel hard cap is 8). Groups with more replicas stay on
+    # static binding. Integer clamped to [2, 8]; default 4. Not sensitive.
+    "VLLM_ASCEND_LPLB_RELIEF_MAX_DUP": lambda: int(
+        os.getenv("VLLM_ASCEND_LPLB_RELIEF_MAX_DUP") or 4
+    ),
 }
 
 # end-env-vars-definition

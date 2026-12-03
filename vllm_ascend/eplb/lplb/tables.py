@@ -58,6 +58,15 @@ class LayerTables:
     b_static: torch.Tensor  # [NC] float32，边行部分恒 1，rank 行高频填 -f_r
     c_vec: torch.Tensor  # [NV] float32，c[m]=1, c[x_M]=BIG_M_COST
     in_scope: torch.Tensor  # [n_logical] bool，入域掩码
+    # 多副本组（12-01 relief 任意放置适配，§2.1）：与上方边表并存的独立视图，
+    # relief 求解器直接由放置表构建 plan/table，不经过 dup=2 视图机器。
+    replica_start: torch.Tensor  # [n_logical+1] int32，CSR 偏移；T=replica_start[-1]
+    replica_rank: torch.Tensor  # [T] int32，各副本所在 rank；专家内按物理 id 升序
+    replica_phy: torch.Tensor  # [T] int32，各副本全局物理 id（rank×slots_per_rank+slot）
+    group_of_expert: torch.Tensor  # [n_logical] int32，≥2 副本专家 → 组 id；-1=静态
+    max_k: int  # 全层最大副本数
+    n_replica_groups: int  # ≥2 副本的专家数（组数）
+    n_out_of_scope_relief: int  # K>relief_max_dup 的专家数（relief 臂出域口径）
     # 静态表模式（LPLB_MODE_FILE=static）：重建放置时用周期热度预解的边比例
     # [E] float32；redirect 跳过逐步 solve/AR，只做 count+map。None=未预解
     ratio_static: torch.Tensor | None = None
@@ -90,6 +99,7 @@ def build_layer_tables(
     global_expert_map: torch.Tensor,
     log2phy_static: torch.Tensor,
     slots_per_rank: int | None = None,
+    relief_max_dup: int = 4,
 ) -> LayerTables:
     """由逐层全局放置表构建边缘表。
 
@@ -102,6 +112,9 @@ def build_layer_tables(
         slots_per_rank: 每卡槽数，取自丢边前的放置表（slots_per_rank_of）。
             传丢边后的表时必须显式给出：缺省按本表 rank 0 行数出，丢边抹掉
             rank 0 的格子后会偏小。
+        relief_max_dup: relief 臂出域口径的副本上限（env 集中定义，默认 4）；
+            只影响 n_out_of_scope_relief 统计，CSR 始终记录放置真值（K>上限
+            组的降级由 planner 在构 plan 时做，见 build_relief_plan_multi 契约）。
     """
     global_expert_map = global_expert_map.to(torch.int64).cpu()
     log2phy_static = log2phy_static.to(torch.int32).cpu()
@@ -121,9 +134,39 @@ def build_layer_tables(
     f_mat = torch.zeros(ep_size, n_logical, dtype=torch.float32)
     n_fixed = 0
     n_out_of_scope = 0
+    # 多副本组 CSR（§2.1）：专家内按物理 id 升序（canonical，脱离视图机器）；
+    # n==0（未放置，不应出现）记单条目指向静态绑定，保证 CSR 覆盖每个专家。
+    replica_start = [0]
+    replica_rank: list[int] = []
+    replica_phy: list[int] = []
+    group_of_expert = torch.full((n_logical,), -1, dtype=torch.int32)
+    n_replica_groups = 0
+    n_out_of_scope_relief = 0
+    max_k = 0
 
     for e in range(n_logical):
         n = int(ndup[e].item())
+        if n >= 1:
+            rs = placed[:, e].nonzero(as_tuple=True)[0]
+            sl = global_expert_map[rs, e]
+            pairs = sorted(
+                zip(
+                    (rs.to(torch.int64) * slots_per_rank + sl).tolist(),
+                    rs.tolist(),
+                )
+            )
+        else:
+            static_phy = int(log2phy_static[e].item())
+            pairs = [(static_phy, static_phy // slots_per_rank)]
+        replica_phy.extend(phy for phy, _ in pairs)
+        replica_rank.extend(rank for _, rank in pairs)
+        replica_start.append(replica_start[-1] + len(pairs))
+        max_k = max(max_k, len(pairs))
+        if len(pairs) >= 2:
+            group_of_expert[e] = n_replica_groups
+            n_replica_groups += 1
+            if len(pairs) > relief_max_dup:
+                n_out_of_scope_relief += 1
         if n == 2:
             ranks = placed[:, e].nonzero(as_tuple=True)[0]
             slots = global_expert_map[ranks, e]
@@ -200,6 +243,13 @@ def build_layer_tables(
         b_static=b_static,
         c_vec=c_vec,
         in_scope=edge_of_expert >= 0,
+        replica_start=torch.tensor(replica_start, dtype=torch.int32),
+        replica_rank=torch.tensor(replica_rank, dtype=torch.int32),
+        replica_phy=torch.tensor(replica_phy, dtype=torch.int32),
+        group_of_expert=group_of_expert,
+        max_k=max_k,
+        n_replica_groups=n_replica_groups,
+        n_out_of_scope_relief=n_out_of_scope_relief,
     )
 
 
