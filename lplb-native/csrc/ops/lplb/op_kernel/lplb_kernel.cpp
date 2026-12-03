@@ -623,34 +623,10 @@ extern "C" void real_map(GM_ADDR ids, GM_ADDR matrix, GM_ADDR table, GM_ADDR wei
 // table is decision-identical to it; the last replica takes the remainder.
 // K<=1 (or garbage K) keeps the static binding and, like slot<0 in the binary
 // kernel, does not advance the per-expert LCG sequence.
-//
-// v3 (2026-12-02): decision-table (dtab) + pointer walk. The type2 window
-// msprof pinned this kernel as Scalar Bound (aiv_scalar_ratio 0.96): the v2
-// hot loop costs 11 scalar UB accesses per token. v3 pre-bakes each expert's
-// LCG decisions into a UB table with vector ops and reduces the walk to 5
-// scalar accesses (ids read, ptr read, dtab read, ptr write, out write).
-// Algebra: p_m = (cursor0 + m*stride) mod pop is the exact flattening of the
-// iterated cursor (499*m == m*(499 mod pop) mod pop), seeded per block from
-// the prefix row exactly like v2. The mod is a float-reciprocal divide with
-// two-sided +-1 fixup (rem<0 -> +pop, rem>=pop -> -pop): the q_hat cast error
-// is absorbed exactly; validity needs R=x/pop < 2^22 and the plugin gate
-// n <= INT_MAX/499 bounds R by ~block_size, far inside. Segment starts are
-// padded to 8 lanes (32B vector-write alignment); full-width 256-lane tail
-// chunks may scribble past a segment into the next expert's head, which the
-// ascending-e build order overwrites afterwards (unread when cnt==0). Blocks
-// whose padded table exceeds the UB budget fall back to the v2 iterated walk
-// (semantics unchanged). Equivalence: 31-case numpy sim (random / garbage-K /
-// invalid ids / mod-stress n>1M / tile-cross, trunc AND round-nearest casts)
-// is bit-exact against the v2 mirror and relief_multi_ref (sim_v3_dtab.py);
-// chained with the 48-case device parity of v2 vs the frozen .so this gives
-// v3 == v2 == production kernel. Production pin stays the frozen _C.abi3.so
-// (045b4c18...); do NOT rebuild this file as the production kernel.
 __global__ __aicore__ void RealRoutesMultiKernel(GM_ADDR ids_addr, GM_ADDR prefix_addr,
                                                  GM_ADDR tables_addr, GM_ADDR weights_addr,
                                                  GM_ADDR out_addr, int32_t n, int32_t E, int32_t n_weight) {
     constexpr int S = 24;
-    constexpr int VL = 256;              // v3 构建向量宽度（256 int32 = 1KB，32B 对齐前提）
-    constexpr int32_t kI32Max = 0x7fffffff;
     const int pid = GetBlockIdx();
     const int lo = SplitAndAlign(n, pid, S, 256);
     const int hi = SplitAndAlign(n, pid + 1, S, 256);
@@ -659,12 +635,7 @@ __global__ __aicore__ void RealRoutesMultiKernel(GM_ADDR ids_addr, GM_ADDR prefi
     // GM->UB 拷贝按 32B 块向下对齐：weights 必须按 8 元素向上取整拷贝
     //（分配器按 32B 填充，越界读安全；多出的槽位无人读），否则尾部槽位读到残留值。
     const int nw_pad = (n_weight + 7) & ~7;
-    // v3 临时向量区 25*VL*4B：共享 iota/zero/one 3 + 专家常量 sV,pV,thrV,dV0..2 共 6 +
-    // chunk 暂存 bV,tm,tx,tq,qp,rem,tt,iHi,iLo,b0,b1,b2,vv 共 12（int32）+ 浮点 xf,rf,rcpV 共 3。
-    // dtab 预算沿用插件 160KB UB 口径扣除固定区与 4KB 余量。
-    int32_t dtab_cap = (160*1024 - (2*kTileElements + 18*E + nw_pad)*4 - 25*VL*4 - 4096) / 4;
-    dtab_cap &= ~7;                      // 段基 8 lane 对齐的前提
-    pipe.InitBuffer(buf, (2*kTileElements + 18*E + nw_pad)*4 + 25*VL*4 + dtab_cap*4);
+    pipe.InitBuffer(buf, (2*kTileElements + 15*E + nw_pad)*4);
     auto all = buf.Get<int32_t>();
     auto ids = all;
     auto out = all[kTileElements];
@@ -677,20 +648,6 @@ __global__ __aicore__ void RealRoutesMultiKernel(GM_ADDR ids_addr, GM_ADDR prefi
     auto total = stride[E];               // total[E]: 全调用每专家 token 数
     auto seedrow = total[E];              // seedrow[E]: 本块之前每专家累计（播种行）
     auto weights = seedrow[E].ReinterpretCast<float>();
-    auto currow = seedrow[E + nw_pad];    // currow[E]: 本块结束时每专家累计（矩阵行 pid）
-    auto cnt = currow[E];                 // cnt[E]: 本块每专家 token 数 = currow - seedrow
-    auto off = cnt[E];                    // off[E]: dtab 段基（构建后兼作行走指针）
-    auto dtab = off[E];                   // dtab[dtab_cap]: 每专家按块内序数的路由决策值
-    auto iota = dtab[dtab_cap];           // iota[VL]: 0..255 常量斜坡（每核铺一次）
-    auto zeroV = iota[VL]; auto oneV = zeroV[VL];
-    auto sV = oneV[VL]; auto pV = sV[VL]; auto thrV = pV[VL];
-    auto dV0 = thrV[VL]; auto dV1 = dV0[VL]; auto dV2 = dV1[VL];
-    auto bV = dV2[VL]; auto tm = bV[VL]; auto tx = tm[VL]; auto tq = tx[VL];
-    auto qp = tq[VL]; auto rem = qp[VL]; auto tt = rem[VL];
-    auto iHi = tt[VL]; auto iLo = iHi[VL];
-    auto b0 = iLo[VL]; auto b1 = b0[VL]; auto b2 = b1[VL]; auto vv = b2[VL];
-    auto xf = vv[VL].ReinterpretCast<float>();
-    auto rf = xf[VL]; auto rcpV = rf[VL];
     GlobalTensor<int32_t> in, matrix, result, placement;
     GlobalTensor<float> weight_gm;
     in.SetGlobalBuffer((__gm__ int32_t*)ids_addr);
@@ -701,7 +658,6 @@ __global__ __aicore__ void RealRoutesMultiKernel(GM_ADDR ids_addr, GM_ADDR prefi
     DataCopy(tbl, placement, 8*E);
     DataCopy(weights, weight_gm, nw_pad);
     DataCopy(total, matrix[(S-1)*E], E);
-    DataCopy(currow, matrix[pid*E], E);
     if (pid > 0) DataCopy(seedrow, matrix[(pid-1)*E], E);
     if (pid==0) Duplicate<int32_t>(seedrow,0,E);
     auto vs=pipe.FetchEventID(HardEvent::V_S);
@@ -739,91 +695,6 @@ __global__ __aicore__ void RealRoutesMultiKernel(GM_ADDR ids_addr, GM_ADDR prefi
             t2.SetValue(e, -1);
         }
     }
-    // ---- v3 段扫描：cnt（本块每专家计数）与 8 lane 对齐的 dtab 段基 ----
-    int32_t acc = 0;
-    for(int e=0;e<E;++e) {
-        const int32_t c = currow.GetValue(e) - seedrow.GetValue(e);
-        cnt.SetValue(e, c);
-        off.SetValue(e, acc);
-        acc += (c + 7) & ~7;
-    }
-    const bool fast = acc + VL <= dtab_cap;
-    if (fast) {
-        for(int i=0;i<VL;++i) iota.SetValue(i,i);
-        auto sv=pipe.FetchEventID(HardEvent::S_V);
-        SetFlag<HardEvent::S_V>(sv); WaitFlag<HardEvent::S_V>(sv);
-        Duplicate<int32_t>(zeroV,0,VL);
-        Duplicate<int32_t>(oneV,1,VL);
-        // ---- v3 构建：按专家升序；尾块整宽越界写由后写专家覆盖（cnt==0 段无人读）----
-        for(int e=0;e<E;++e) {
-            const int32_t c = cnt.GetValue(e);
-            if(c<=0) continue;
-            const int32_t seg = off.GetValue(e);
-            const int32_t k = tbl.GetValue(e+7*E);
-            const int32_t population = total.GetValue(e);
-            const bool live = k>=2 && k<=4 && population>0 && t0.GetValue(e)>=0;
-            if(!live) {
-                Duplicate<int32_t>(dtab[seg], tbl.GetValue(e), c);
-                continue;
-            }
-            const int32_t st = stride.GetValue(e);
-            const float rcp = 1.0f / static_cast<float>(population);
-            Duplicate<int32_t>(sV, st, VL);
-            Duplicate<int32_t>(pV, population, VL);
-            Duplicate<float>(rcpV, rcp, VL);
-            const int32_t pj[4] = {tbl.GetValue(e), tbl.GetValue(e+E),
-                                   tbl.GetValue(e+2*E), tbl.GetValue(e+3*E)};
-            Duplicate<int32_t>(dV0, pj[1]-pj[0], VL);
-            Duplicate<int32_t>(dV1, pj[2]-pj[1], VL);
-            Duplicate<int32_t>(dV2, pj[3]-pj[2], VL);
-            const int32_t tj[3] = {t0.GetValue(e),
-                                   k>2 ? t1.GetValue(e) : kI32Max,
-                                   k>3 ? t2.GetValue(e) : kI32Max};
-            int32_t basev = cursor.GetValue(e);
-            for(int32_t b=0;b<c;b+=VL) {
-                Duplicate<int32_t>(bV, basev, VL);
-                basev += VL * st;
-                Mul<int32_t>(tm, iota, sV, VL);
-                Add<int32_t>(tx, tm, bV, VL);              // x = cursor0 + m*stride
-                Cast<float, int32_t>(xf, tx, RoundMode::CAST_NONE, VL);
-                Mul<float>(rf, xf, rcpV, VL);
-                Cast<int32_t, float>(tq, rf, RoundMode::CAST_TRUNC, VL);  // q̂，±1 由双侧修正吸收
-                Mul<int32_t>(qp, tq, pV, VL);
-                Sub<int32_t>(rem, tx, qp, VL);             // rem ∈ (−pop, 2·pop)
-                // 下折：rem − pop·[rem ≥ pop]（整数指示：rem−pop+1 夹到 {0,1}）
-                Sub<int32_t>(tt, rem, pV, VL);
-                Add<int32_t>(tt, tt, oneV, VL);
-                Max<int32_t>(tt, tt, zeroV, VL);
-                Min<int32_t>(iHi, tt, oneV, VL);
-                Mul<int32_t>(tt, iHi, pV, VL);
-                Sub<int32_t>(rem, rem, tt, VL);
-                // 上折：rem + pop·[rem < 0]
-                Sub<int32_t>(tt, zeroV, rem, VL);
-                Max<int32_t>(tt, tt, zeroV, VL);
-                Min<int32_t>(iLo, tt, oneV, VL);
-                Mul<int32_t>(tt, iLo, pV, VL);
-                Add<int32_t>(rem, rem, tt, VL);            // pm = x mod pop，精确
-                // 阈值指示 b_j = [pm ≥ t_j]（无效阈值用 INT_MAX 哨兵，恒假）
-                for(int j=0;j<3;++j) {
-                    Duplicate<int32_t>(thrV, tj[j], VL);
-                    Sub<int32_t>(tt, rem, thrV, VL);
-                    Add<int32_t>(tt, tt, oneV, VL);
-                    Max<int32_t>(tt, tt, zeroV, VL);
-                    if(j==0)      Min<int32_t>(b0, tt, oneV, VL);
-                    else if(j==1) Min<int32_t>(b1, tt, oneV, VL);
-                    else          Min<int32_t>(b2, tt, oneV, VL);
-                }
-                // 望远镜拼值：v = p0 + Σ b_j·(p_{j+1} − p_j)
-                Duplicate<int32_t>(vv, pj[0], VL);
-                Mul<int32_t>(tt, b0, dV0, VL); Add<int32_t>(vv, vv, tt, VL);
-                Mul<int32_t>(tt, b1, dV1, VL); Add<int32_t>(vv, vv, tt, VL);
-                Mul<int32_t>(tt, b2, dV2, VL); Add<int32_t>(vv, vv, tt, VL);
-                Add<int32_t>(dtab[seg + b], vv, zeroV, VL);  // 整宽写（段基 8 lane 对齐）
-            }
-        }
-        auto bv=pipe.FetchEventID(HardEvent::V_S);
-        SetFlag<HardEvent::V_S>(bv); WaitFlag<HardEvent::V_S>(bv);
-    }
     for(int base=lo;base<hi;base+=kTileElements) {
         int len=hi-base < kTileElements ? hi-base:kTileElements;
         DataCopyExtParams extent{1,ByteSize<int32_t>(len),0,0,0};
@@ -831,43 +702,30 @@ __global__ __aicore__ void RealRoutesMultiKernel(GM_ADDR ids_addr, GM_ADDR prefi
         DataCopyPad(ids,in[base],extent,pad);
         auto sync=pipe.FetchEventID(HardEvent::MTE2_S);
         SetFlag<HardEvent::MTE2_S>(sync); WaitFlag<HardEvent::MTE2_S>(sync);
-        if (fast) {
-            // v3 行走：每 token 5 次标量 UB 访问（非法 id 不推进指针，同 v2/ref）
-            for(int j=0;j<len;++j) {
-                int e=ids.GetValue(j);
-                if(e<0) e+=E;
-                if(e<0 || e>=E) { out.SetValue(j,-1); continue; }
-                const int idx=off.GetValue(e);
-                out.SetValue(j, dtab.GetValue(idx));
-                off.SetValue(e, idx+1);
-            }
-        } else {
-            // v2 迭代路径回退（dtab 超预算的大块）：与冻结内核语义一致
-            for(int j=0;j<len;++j) {
-                int e=ids.GetValue(j);
-                if(e<0) e+=E;
-                if(e<0 || e>=E) { out.SetValue(j,-1); continue; }
-                int h=tbl.GetValue(e);
-                const int t=t0.GetValue(e);
-                if(t>=0) {
-                    const int pseudo=cursor.GetValue(e);
-                    const int32_t population=total.GetValue(e);
-                    const int32_t next=pseudo+stride.GetValue(e);
-                    cursor.SetValue(e, next>=population ? next-population : next);
-                    int c=0;
-                    if(pseudo>=t) {
-                        c=1;
-                        const int tu=t1.GetValue(e);
-                        if(tu>=0 && pseudo>=tu) {
-                            c=2;
-                            const int tv=t2.GetValue(e);
-                            if(tv>=0 && pseudo>=tv) c=3;
-                        }
+        for(int j=0;j<len;++j) {
+            int e=ids.GetValue(j);
+            if(e<0) e+=E;
+            if(e<0 || e>=E) { out.SetValue(j,-1); continue; }
+            int h=tbl.GetValue(e);
+            const int t=t0.GetValue(e);
+            if(t>=0) {
+                const int pseudo=cursor.GetValue(e);
+                const int32_t population=total.GetValue(e);
+                const int32_t next=pseudo+stride.GetValue(e);
+                cursor.SetValue(e, next>=population ? next-population : next);
+                int c=0;
+                if(pseudo>=t) {
+                    c=1;
+                    const int tu=t1.GetValue(e);
+                    if(tu>=0 && pseudo>=tu) {
+                        c=2;
+                        const int tv=t2.GetValue(e);
+                        if(tv>=0 && pseudo>=tv) c=3;
                     }
-                    h=tbl.GetValue(e+c*E);
                 }
-                out.SetValue(j,h);
+                h=tbl.GetValue(e+c*E);
             }
+            out.SetValue(j,h);
         }
         auto next2=pipe.FetchEventID(HardEvent::S_MTE2);
         SetFlag<HardEvent::S_MTE2>(next2); WaitFlag<HardEvent::S_MTE2>(next2);
@@ -878,9 +736,178 @@ __global__ __aicore__ void RealRoutesMultiKernel(GM_ADDR ids_addr, GM_ADDR prefi
         SetFlag<HardEvent::MTE3_S>(done); WaitFlag<HardEvent::MTE3_S>(done);
     }
 }
+// ---- v4（2026-12-02, opt/tier2-design-20261202）：K=1 向量预解 + 偏移域慢路 ----
+// 与 v2 输出逐位一致。流量事实：~75% token 落在非 live 专家（K<=1 或 pop==0），
+// v2 对它们每 token 付 ids/t0/tbl/out 四访问；15-16 个 live 专家扛 ~25% token，
+// 每 token ~7 次随机访问 + 阈值级联。v4 拆开两类流量：
+//   A 向量预解（打 75%）：每 256-lane chunk，负 id 调整（+E·[ids<0]，等价 v2 的
+//     if(e<0) e+=E）与 "非 live 专家 → phy0 静态绑定" 都在向量单元完成
+//     （Compares+Select 链；向量单元在 v2 里全闲）。preout 哨兵 -2：
+//     -2 = 无链命中（live 或非法 id，走慢路）；其余值 = 命中，直通写出
+//     （phy0 若为 -1 等 degenerate 值也原样写出，与 v2 一致；phy 不可能为 -2）。
+//   B 标量慢路（打 25%，preout==-2）：偏移域 d = pseudo - t0，阈值判定塌缩为
+//     d>=0 / d>=t1-t0 / d>=t2-t0 符号比较；步进 wrap 判据 dn >= pop-t0、
+//     回绕减 pop —— 是 v2 游标递推的整数平移，逐位等价；播种表达式与 v2 逐字相同。
+// host 按 n 分派（real_map_multi）：小 n 走原 v2 一字不动（524 门槛按构造满足）。
+__global__ __aicore__ void RealRoutesMultiKernelV4(GM_ADDR ids_addr, GM_ADDR prefix_addr,
+                                                   GM_ADDR tables_addr, GM_ADDR weights_addr,
+                                                   GM_ADDR out_addr, int32_t n, int32_t E, int32_t n_weight) {
+    constexpr int S = 24;
+    constexpr int VL = 256;   // int32 整 repeat（8×32B）；向量段一律整 chunk 处理
+    const int pid = GetBlockIdx();
+    const int lo = SplitAndAlign(n, pid, S, 256);
+    const int hi = SplitAndAlign(n, pid + 1, S, 256);
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf;
+    // weights 同 v2 按 8 元素向上取整拷贝（GM->UB 32B 块向下对齐，见 v2 注释）
+    const int nw_pad = (n_weight + 7) & ~7;
+    pipe.InitBuffer(buf, (3*kTileElements + 16*E + 7*VL + VL/4 + nw_pad)*4);
+    auto all = buf.Get<int32_t>();
+    auto ids = all;
+    auto out = all[kTileElements];
+    auto preout = all[2*kTileElements];  // preout[j]: -2=慢路；其余=直通值
+    auto tbl = all[3*kTileElements];     // tbl[8][E]: rows phy_0..phy_3 | wslot_0..wslot_2 | K
+    auto t0 = tbl[8*E];                  // 同 v2（-1 = 静态绑定）
+    auto t1o = t0[E];                    // t1-t0（-1 = 无）
+    auto t2o = t1o[E];                   // t2-t0（-1 = 无）
+    auto dcur = t2o[E];                  // 偏移域游标 pseudo-t0
+    auto stride = dcur[E];               // 499 % population（同 v2）
+    auto wrap = stride[E];               // population - t0（wrap 判据）
+    auto total = wrap[E];                // population（同 v2）
+    auto seedrow = total[E];             // 同 v2
+    auto vt = seedrow[E];                // 向量临时 zeroV/oneV/EV/ta/tb 各 VL
+    auto idsF = vt[5*VL].ReinterpretCast<float>();          // Select 只支持 half/float 域：
+    auto preF = vt[6*VL].ReinterpretCast<float>();          // 链在 float 域跑（值全为小整数，精确）
+    auto mask = vt[7*VL].ReinterpretCast<uint8_t>();        // Compares 掩码（int32 域比较），VL 字节
+    auto weights = vt[7*VL + VL/4].ReinterpretCast<float>();
+    GlobalTensor<int32_t> in, matrix, result, placement;
+    GlobalTensor<float> weight_gm;
+    in.SetGlobalBuffer((__gm__ int32_t*)ids_addr);
+    matrix.SetGlobalBuffer((__gm__ int32_t*)prefix_addr);
+    placement.SetGlobalBuffer((__gm__ int32_t*)tables_addr);
+    result.SetGlobalBuffer((__gm__ int32_t*)out_addr);
+    weight_gm.SetGlobalBuffer((__gm__ float*)weights_addr);
+    DataCopy(tbl, placement, 8*E);
+    DataCopy(weights, weight_gm, nw_pad);
+    DataCopy(total, matrix[(S-1)*E], E);
+    if (pid > 0) DataCopy(seedrow, matrix[(pid-1)*E], E);
+    if (pid==0) Duplicate<int32_t>(seedrow,0,E);
+    auto vs=pipe.FetchEventID(HardEvent::V_S);
+    SetFlag<HardEvent::V_S>(vs); WaitFlag<HardEvent::V_S>(vs);
+    auto ms=pipe.FetchEventID(HardEvent::MTE2_S);
+    SetFlag<HardEvent::MTE2_S>(ms); WaitFlag<HardEvent::MTE2_S>(ms);
+    // ---- setup：同 v2 阈值/播种 + 偏移域量（整数平移，判定等价）----
+    for(int e=0;e<E;++e) {
+        const int32_t population = total.GetValue(e);
+        const int32_t k = tbl.GetValue(e+7*E);
+        const bool live = k>=2 && k<=4 && population>0;
+        float cum = 0.0f;
+        if (live) {
+            cum += weights.GetValue(tbl.GetValue(e+4*E));
+            const int32_t thr0 = static_cast<int32_t>(cum*population);
+            t0.SetValue(e, thr0);
+            const int32_t seq = seedrow.GetValue(e);
+            const int32_t seed = seq == population ? 0 : seq;
+            dcur.SetValue(e, (seed * 499 + 41) % population - thr0);
+            stride.SetValue(e, 499 % population);
+            wrap.SetValue(e, population - thr0);
+            if (k>2) {
+                cum += weights.GetValue(tbl.GetValue(e+5*E));
+                t1o.SetValue(e, static_cast<int32_t>(cum*population) - thr0);
+            } else {
+                t1o.SetValue(e, -1);
+            }
+            if (k>3) {
+                cum += weights.GetValue(tbl.GetValue(e+6*E));
+                t2o.SetValue(e, static_cast<int32_t>(cum*population) - thr0);
+            } else {
+                t2o.SetValue(e, -1);
+            }
+        } else {
+            t0.SetValue(e, -1);
+            t1o.SetValue(e, -1);
+            t2o.SetValue(e, -1);
+        }
+    }
+    auto zeroV = vt;
+    auto oneV = vt[VL];
+    auto EV = vt[2*VL];
+    auto ta = vt[3*VL];
+    auto tb = vt[4*VL];
+    Duplicate<int32_t>(zeroV,0,VL);
+    Duplicate<int32_t>(oneV,1,VL);
+    Duplicate<int32_t>(EV,E,VL);
+    for(int base=lo;base<hi;base+=kTileElements) {
+        int len=hi-base < kTileElements ? hi-base:kTileElements;
+        DataCopyExtParams extent{1,ByteSize<int32_t>(len),0,0,0};
+        DataCopyPadExtParams<int32_t> pad{false,0,0,0};
+        DataCopyPad(ids,in[base],extent,pad);
+        auto m2v=pipe.FetchEventID(HardEvent::MTE2_V);
+        SetFlag<HardEvent::MTE2_V>(m2v); WaitFlag<HardEvent::MTE2_V>(m2v);
+        // ---- A. 向量预解：负 id 调整 + 非 live 专家 Select 链（float 域）----
+        const int chunks=(len+VL-1)/VL;   // 尾 chunk 整 VL：垃圾 lane 无标量读者
+        for(int c=0;c<chunks;++c) {
+            auto idc=ids[c*VL];
+            Sub<int32_t>(ta,zeroV,idc,VL);       // ta=-ids
+            Max<int32_t>(ta,ta,zeroV,VL);        // ta=max(-ids,0)
+            Min<int32_t>(tb,ta,oneV,VL);         // tb=[ids<0]
+            Mul<int32_t>(ta,tb,EV,VL);           // ta=E·[ids<0]
+            Add<int32_t>(idc,idc,ta,VL);         // ids+=E·[ids<0]（就地）
+            Cast<float,int32_t>(idsF[c*VL],idc,RoundMode::CAST_TRUNC,VL);
+            Duplicate<float>(preF[c*VL],-2.0f,VL);   // -2=慢路哨兵
+        }
+        for(int e=0;e<E;++e) {
+            if(t0.GetValue(e)>=0) continue;      // live 专家留给慢路
+            const float phy=(float)tbl.GetValue(e);
+            for(int c=0;c<chunks;++c) {
+                Compares(mask,ids[c*VL],(int32_t)e,CMPMODE::NE,VL);   // int32 域精确比较，真=≠e
+                Select(preF[c*VL],mask,preF[c*VL],phy,
+                       SELMODE::VSEL_TENSOR_SCALAR_MODE,VL);          // 命中(假)写 phy（小整数，float 精确）
+            }
+        }
+        for(int c=0;c<chunks;++c) {
+            Cast<int32_t,float>(preout[c*VL],preF[c*VL],RoundMode::CAST_RINT,VL);
+        }
+        auto vsw=pipe.FetchEventID(HardEvent::V_S);
+        SetFlag<HardEvent::V_S>(vsw); WaitFlag<HardEvent::V_S>(vsw);
+        // ---- B. 标量：preout!=-2 直通（~75%）；否则偏移域慢路（~25%）----
+        for(int j=0;j<len;++j) {
+            const int p=preout.GetValue(j);
+            if(p!=-2) { out.SetValue(j,p); continue; }
+            const int e=ids.GetValue(j);
+            if(e<0 || e>=E) { out.SetValue(j,-1); continue; }
+            const int d=dcur.GetValue(e);
+            const int dn=d+stride.GetValue(e);
+            dcur.SetValue(e, dn>=wrap.GetValue(e) ? dn-total.GetValue(e) : dn);
+            int cc=0;
+            if(d>=0) {
+                cc=1;
+                const int tu=t1o.GetValue(e);
+                if(tu>=0 && d>=tu) {
+                    cc=2;
+                    const int tv=t2o.GetValue(e);
+                    if(tv>=0 && d>=tv) cc=3;
+                }
+            }
+            out.SetValue(j,tbl.GetValue(e+cc*E));
+        }
+        auto next2=pipe.FetchEventID(HardEvent::S_MTE2);
+        SetFlag<HardEvent::S_MTE2>(next2); WaitFlag<HardEvent::S_MTE2>(next2);
+        auto ready=pipe.FetchEventID(HardEvent::S_MTE3);
+        SetFlag<HardEvent::S_MTE3>(ready); WaitFlag<HardEvent::S_MTE3>(ready);
+        DataCopyPad(result[base],out,extent);
+        auto done=pipe.FetchEventID(HardEvent::MTE3_S);
+        SetFlag<HardEvent::MTE3_S>(done); WaitFlag<HardEvent::MTE3_S>(done);
+    }
+}
+// ---- v4 分派：大 n 走向量预解版；小 n 走原 v2 一字不动（524 门槛按构造不回退）----
+constexpr int32_t kV4MinTokens = 4096;
 extern "C" void real_map_multi(GM_ADDR ids, GM_ADDR matrix, GM_ADDR table, GM_ADDR weights,
                                GM_ADDR result, int n, int E, int n_weight, void* stream) {
-    RealRoutesMultiKernel<<<24,nullptr,stream>>>(ids,matrix,table,weights,result,n,E,n_weight);
+    if (n >= kV4MinTokens)
+        RealRoutesMultiKernelV4<<<24,nullptr,stream>>>(ids,matrix,table,weights,result,n,E,n_weight);
+    else
+        RealRoutesMultiKernel<<<24,nullptr,stream>>>(ids,matrix,table,weights,result,n,E,n_weight);
 }
 
 extern "C" void ordered_map(GM_ADDR ids, GM_ADDR matrix, GM_ADDR table, GM_ADDR limits,
