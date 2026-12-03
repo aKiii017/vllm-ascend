@@ -761,7 +761,7 @@ __global__ __aicore__ void RealRoutesMultiKernelV4(GM_ADDR ids_addr, GM_ADDR pre
     TBuf<TPosition::VECCALC> buf;
     // weights 同 v2 按 8 元素向上取整拷贝（GM->UB 32B 块向下对齐，见 v2 注释）
     const int nw_pad = (n_weight + 7) & ~7;
-    pipe.InitBuffer(buf, (3*kTileElements + 16*E + 7*VL + VL/4 + nw_pad)*4);
+    pipe.InitBuffer(buf, (4*kTileElements + 16*E + 7*VL + VL/4 + nw_pad)*4);
     auto all = buf.Get<int32_t>();
     auto ids = all;
     auto out = all[kTileElements];
@@ -775,10 +775,10 @@ __global__ __aicore__ void RealRoutesMultiKernelV4(GM_ADDR ids_addr, GM_ADDR pre
     auto wrap = stride[E];               // population - t0（wrap 判据）
     auto total = wrap[E];                // population（同 v2）
     auto seedrow = total[E];             // 同 v2
-    auto vt = seedrow[E];                // 向量临时 zeroV/oneV/EV/ta/tb 各 VL
-    auto idsF = vt[5*VL].ReinterpretCast<float>();          // Select 只支持 half/float 域：
-    auto preF = vt[6*VL].ReinterpretCast<float>();          // 链在 float 域跑（值全为小整数，精确）
-    auto mask = vt[7*VL].ReinterpretCast<uint8_t>();        // Compares 掩码（int32 域比较），VL 字节
+    auto vt = seedrow[E];                // 向量临时 zeroV/oneV/EV/ta/tb/phyF 各 VL
+    auto phyF = vt[5*VL].ReinterpretCast<float>();          // 本轮非 live 专家 phy0 的 float 广播
+    auto preF = vt[7*VL + VL/4 + nw_pad].ReinterpretCast<float>(); // Select 只支持 half/float 域（值全为小整数，精确）
+    auto mask = vt[7*VL].ReinterpretCast<uint8_t>();        // Compares 掩码（位打包），VL 字节
     auto weights = vt[7*VL + VL/4].ReinterpretCast<float>();
     GlobalTensor<int32_t> in, matrix, result, placement;
     GlobalTensor<float> weight_gm;
@@ -844,7 +844,7 @@ __global__ __aicore__ void RealRoutesMultiKernelV4(GM_ADDR ids_addr, GM_ADDR pre
         DataCopyPad(ids,in[base],extent,pad);
         auto m2v=pipe.FetchEventID(HardEvent::MTE2_V);
         SetFlag<HardEvent::MTE2_V>(m2v); WaitFlag<HardEvent::MTE2_V>(m2v);
-        // ---- A. 向量预解：负 id 调整 + 非 live 专家 Select 链（float 域）----
+        // ---- A. 向量预解：负 id 调整 + 非 live 专家 Select 链（float 域；TT 累积式）----
         const int chunks=(len+VL-1)/VL;   // 尾 chunk 整 VL：垃圾 lane 无标量读者
         for(int c=0;c<chunks;++c) {
             auto idc=ids[c*VL];
@@ -853,16 +853,20 @@ __global__ __aicore__ void RealRoutesMultiKernelV4(GM_ADDR ids_addr, GM_ADDR pre
             Min<int32_t>(tb,ta,oneV,VL);         // tb=[ids<0]
             Mul<int32_t>(ta,tb,EV,VL);           // ta=E·[ids<0]
             Add<int32_t>(idc,idc,ta,VL);         // ids+=E·[ids<0]（就地）
-            Cast<float,int32_t>(idsF[c*VL],idc,RoundMode::CAST_TRUNC,VL);
             Duplicate<float>(preF[c*VL],-2.0f,VL);   // -2=慢路哨兵
         }
         for(int e=0;e<E;++e) {
             if(t0.GetValue(e)>=0) continue;      // live 专家留给慢路
-            const float phy=(float)tbl.GetValue(e);
+            Duplicate<float>(phyF,(float)tbl.GetValue(e),VL);   // 本专家 phy0 广播（块间复用）
             for(int c=0;c<chunks;++c) {
-                Compares(mask,ids[c*VL],(int32_t)e,CMPMODE::NE,VL);   // int32 域精确比较，真=≠e
-                Select(preF[c*VL],mask,preF[c*VL],phy,
-                       SELMODE::VSEL_TENSOR_SCALAR_MODE,VL);          // 命中(假)写 phy（小整数，float 精确）
+                // dav_c220 坑（12-03 上卡实证）：int32 标量比较的 cmpMode 被 impl 忽略、
+                // 恒编码为 vcmpvs_eq（impl 注释 “int32_t only support CMPMODE::EQ”）→ 位=命中
+                Compares(mask,ids[c*VL],(int32_t)e,CMPMODE::EQ,VL);
+                // TT 模式实测语义（12-03 上卡实证）：位1→src0(phyF)、位0→src1(preF)——
+                // 命中写 phy0、未命中保持哨兵（累积不变式）；标量 count 模式 Select 勿用：
+                // 其 cmpmask scratch 与标量读有非确定性互扰（块内散点 -1，复跑波动）
+                Select(preF[c*VL],mask,phyF,preF[c*VL],
+                       SELMODE::VSEL_TENSOR_TENSOR_MODE,VL);
             }
         }
         for(int c=0;c<chunks;++c) {
