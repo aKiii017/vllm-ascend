@@ -616,6 +616,131 @@ extern "C" void real_map(GM_ADDR ids, GM_ADDR matrix, GM_ADDR table, GM_ADDR wei
     RealRoutesKernel<true><<<24,nullptr,stream>>>(ids,matrix,table,weights,result,n,E,n_weight);
 }
 
+// Multi-replica relief apply for the relief chain only (binary/gj paths keep
+// RealRoutesKernel<true>). Table is [8,E]: rows phy_0..phy_3 | wslot_0..wslot_2 | K.
+// Per expert the K-1 cumulative float thresholds t_j = (int32)(cum_j * pop)
+// replicate the binary kernel's expression exactly, so K=2 with a home-first
+// table is decision-identical to it; the last replica takes the remainder.
+// K<=1 (or garbage K) keeps the static binding and, like slot<0 in the binary
+// kernel, does not advance the per-expert LCG sequence.
+__global__ __aicore__ void RealRoutesMultiKernel(GM_ADDR ids_addr, GM_ADDR prefix_addr,
+                                                 GM_ADDR tables_addr, GM_ADDR weights_addr,
+                                                 GM_ADDR out_addr, int32_t n, int32_t E, int32_t n_weight) {
+    constexpr int S = 24;
+    const int pid = GetBlockIdx();
+    const int lo = SplitAndAlign(n, pid, S, 256);
+    const int hi = SplitAndAlign(n, pid + 1, S, 256);
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf;
+    // GM->UB 拷贝按 32B 块向下对齐：weights 必须按 8 元素向上取整拷贝
+    //（分配器按 32B 填充，越界读安全；多出的槽位无人读），否则尾部槽位读到残留值。
+    const int nw_pad = (n_weight + 7) & ~7;
+    pipe.InitBuffer(buf, (2*kTileElements + 15*E + nw_pad)*4);
+    auto all = buf.Get<int32_t>();
+    auto ids = all;
+    auto out = all[kTileElements];
+    auto tbl = all[2*kTileElements];      // tbl[8][E]: rows phy_0..phy_3 | wslot_0..wslot_2 | K
+    auto t0 = tbl[8*E];                   // t0[E]: 累计阈值 1（-1 = 静态绑定，不劈不分流）
+    auto t1 = t0[E];                      // t1[E]: 累计阈值 2（-1 = 无）
+    auto t2 = t1[E];                      // t2[E]: 累计阈值 3（-1 = 无）
+    auto cursor = t2[E];                  // cursor[E]: LCG 游标（K>=2 且 pop>0 使用）
+    auto stride = cursor[E];              // stride[E]: 499 % population
+    auto total = stride[E];               // total[E]: 全调用每专家 token 数
+    auto seedrow = total[E];              // seedrow[E]: 本块之前每专家累计（播种行）
+    auto weights = seedrow[E].ReinterpretCast<float>();
+    GlobalTensor<int32_t> in, matrix, result, placement;
+    GlobalTensor<float> weight_gm;
+    in.SetGlobalBuffer((__gm__ int32_t*)ids_addr);
+    matrix.SetGlobalBuffer((__gm__ int32_t*)prefix_addr);
+    placement.SetGlobalBuffer((__gm__ int32_t*)tables_addr);
+    result.SetGlobalBuffer((__gm__ int32_t*)out_addr);
+    weight_gm.SetGlobalBuffer((__gm__ float*)weights_addr);
+    DataCopy(tbl, placement, 8*E);
+    DataCopy(weights, weight_gm, nw_pad);
+    DataCopy(total, matrix[(S-1)*E], E);
+    if (pid > 0) DataCopy(seedrow, matrix[(pid-1)*E], E);
+    if (pid==0) Duplicate<int32_t>(seedrow,0,E);
+    auto vs=pipe.FetchEventID(HardEvent::V_S);
+    SetFlag<HardEvent::V_S>(vs); WaitFlag<HardEvent::V_S>(vs);
+    auto ms=pipe.FetchEventID(HardEvent::MTE2_S);
+    SetFlag<HardEvent::MTE2_S>(ms); WaitFlag<HardEvent::MTE2_S>(ms);
+    // ---- setup：按专家预计算累计阈值行 + LCG 播种（-1 哨兵 = 静态绑定）----
+    for(int e=0;e<E;++e) {
+        const int32_t population = total.GetValue(e);
+        const int32_t k = tbl.GetValue(e+7*E);
+        const bool live = k>=2 && k<=4 && population>0;
+        float cum = 0.0f;
+        if (live) {
+            cum += weights.GetValue(tbl.GetValue(e+4*E));
+            t0.SetValue(e, static_cast<int32_t>(cum*population));
+            // Same walk continuation as the binary kernel: preceding blocks
+            // already consumed seedrow.GetValue(e) ordinals for this expert.
+            const int32_t seq = seedrow.GetValue(e);
+            const int32_t seed = seq == population ? 0 : seq;
+            cursor.SetValue(e, (seed * 499 + 41) % population);
+            stride.SetValue(e, 499 % population);
+        } else {
+            t0.SetValue(e, -1);
+        }
+        if (live && k>2) {
+            cum += weights.GetValue(tbl.GetValue(e+5*E));
+            t1.SetValue(e, static_cast<int32_t>(cum*population));
+        } else {
+            t1.SetValue(e, -1);
+        }
+        if (live && k>3) {
+            cum += weights.GetValue(tbl.GetValue(e+6*E));
+            t2.SetValue(e, static_cast<int32_t>(cum*population));
+        } else {
+            t2.SetValue(e, -1);
+        }
+    }
+    for(int base=lo;base<hi;base+=kTileElements) {
+        int len=hi-base < kTileElements ? hi-base:kTileElements;
+        DataCopyExtParams extent{1,ByteSize<int32_t>(len),0,0,0};
+        DataCopyPadExtParams<int32_t> pad{false,0,0,0};
+        DataCopyPad(ids,in[base],extent,pad);
+        auto sync=pipe.FetchEventID(HardEvent::MTE2_S);
+        SetFlag<HardEvent::MTE2_S>(sync); WaitFlag<HardEvent::MTE2_S>(sync);
+        for(int j=0;j<len;++j) {
+            int e=ids.GetValue(j);
+            if(e<0) e+=E;
+            if(e<0 || e>=E) { out.SetValue(j,-1); continue; }
+            int h=tbl.GetValue(e);
+            const int t=t0.GetValue(e);
+            if(t>=0) {
+                const int pseudo=cursor.GetValue(e);
+                const int32_t population=total.GetValue(e);
+                const int32_t next=pseudo+stride.GetValue(e);
+                cursor.SetValue(e, next>=population ? next-population : next);
+                int c=0;
+                if(pseudo>=t) {
+                    c=1;
+                    const int tu=t1.GetValue(e);
+                    if(tu>=0 && pseudo>=tu) {
+                        c=2;
+                        const int tv=t2.GetValue(e);
+                        if(tv>=0 && pseudo>=tv) c=3;
+                    }
+                }
+                h=tbl.GetValue(e+c*E);
+            }
+            out.SetValue(j,h);
+        }
+        auto next2=pipe.FetchEventID(HardEvent::S_MTE2);
+        SetFlag<HardEvent::S_MTE2>(next2); WaitFlag<HardEvent::S_MTE2>(next2);
+        auto ready=pipe.FetchEventID(HardEvent::S_MTE3);
+        SetFlag<HardEvent::S_MTE3>(ready); WaitFlag<HardEvent::S_MTE3>(ready);
+        DataCopyPad(result[base],out,extent);
+        auto done=pipe.FetchEventID(HardEvent::MTE3_S);
+        SetFlag<HardEvent::MTE3_S>(done); WaitFlag<HardEvent::MTE3_S>(done);
+    }
+}
+extern "C" void real_map_multi(GM_ADDR ids, GM_ADDR matrix, GM_ADDR table, GM_ADDR weights,
+                               GM_ADDR result, int n, int E, int n_weight, void* stream) {
+    RealRoutesMultiKernel<<<24,nullptr,stream>>>(ids,matrix,table,weights,result,n,E,n_weight);
+}
+
 extern "C" void ordered_map(GM_ADDR ids, GM_ADDR matrix, GM_ADDR table, GM_ADDR limits,
                             GM_ADDR out, int n, int experts, void* stream) {
     RealRoutesKernel<true,true><<<24,nullptr,stream>>>(ids,matrix,table,limits,out,n,experts,0);
